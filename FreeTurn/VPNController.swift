@@ -174,7 +174,8 @@ final class VPNController: ObservableObject {
             if control.extBuild != appBuild { return "build mismatch (app \(appBuild), ext \(control.extBuild))" }
             return ipcStatus.hasPrefix("ok") ? "ok" : "ok (IPC unavailable, using control channel)"
         }
-        if !SharedLog.read().isEmpty { return "control channel down (\(control.status)), using file log" }
+        if SharedLog.fileSize > 0 { return "control channel down (\(control.status)), using file log" }
+        if AppLogArchive.fileSize > 0 { return "control channel down (\(control.status)), using received log" }
         return "no control channel (\(control.status)) and no file log"
     }
 

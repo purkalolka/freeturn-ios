@@ -80,9 +80,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         control.start(token: conf["controlToken"] as? String
             ?? conf["beaconToken"] as? String
             ?? "")
-        SharedLog.clear()
         SharedLog.captchaURL = nil
         MobileTuneForExtension()
+        if !sameConfig { SharedLog.write("[EXT] ----- new VPN session -----") }
         SharedLog.write("[EXT] startTunnel called, build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"), group \(SharedLog.groupID)")
         self.configJSON = configJSON
         if sameConfig {
@@ -194,6 +194,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         SharedLog.write("[EXT] stopTunnel reason=\(reason.rawValue)")
         teardownRuntime()
+        SharedLog.flush()
         completionHandler()
     }
 

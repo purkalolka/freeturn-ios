@@ -41,6 +41,7 @@ final class ControlClient: ObservableObject {
     private var buffer = Data()
     /// Absolute UTF-8 end offset of the log text currently held in `logText`.
     private var offset = 0
+    private var mirroredOffset = 0
     private var receivedSnapshot = false
     private var snapshotRequested = false
     private var reconnectScheduled = false
@@ -53,6 +54,7 @@ final class ControlClient: ObservableObject {
         logText = ""
         buffer.removeAll(keepingCapacity: true)
         offset = 0
+        mirroredOffset = 0
         receivedSnapshot = false
         snapshotRequested = false
         reconnectScheduled = false
@@ -78,6 +80,7 @@ final class ControlClient: ObservableObject {
     func clearLocalLog() {
         logText = ""
         offset = 0
+        mirroredOffset = 0
         receivedSnapshot = false
         snapshotRequested = false
     }
@@ -263,6 +266,17 @@ final class ControlClient: ObservableObject {
             captcha = message.captcha
             tunnelState = message.state ?? tunnelState
             offset = message.offsetEnd ?? 0
+            let snapshot = message.log ?? ""
+            if offset < mirroredOffset { mirroredOffset = 0 }
+            let bytes = Array(snapshot.utf8)
+            let start = max(0, offset - bytes.count)
+            if mirroredOffset < offset {
+                let skip = max(0, mirroredOffset - start)
+                if skip < bytes.count {
+                    AppLogArchive.append(String(decoding: bytes[skip...], as: UTF8.self))
+                }
+                mirroredOffset = offset
+            }
         case "log":
             connected = true
             guard let text = message.log,
@@ -282,10 +296,13 @@ final class ControlClient: ObservableObject {
             let bytes = Array(text.utf8)
             let skip = offset - start
             if skip < bytes.count {
-                logText += String(decoding: bytes[skip...], as: UTF8.self)
+                let newText = String(decoding: bytes[skip...], as: UTF8.self)
+                logText += newText
+                AppLogArchive.append(newText)
                 trimLog()
             }
             offset = end
+            mirroredOffset = end
         case "state":
             connected = true
             extBuild = message.build ?? extBuild
@@ -302,6 +319,8 @@ final class ControlClient: ObservableObject {
         case "reset":
             logText = ""
             offset = 0
+            mirroredOffset = 0
+            AppLogArchive.clear()
             receivedSnapshot = true
             snapshotRequested = false
         case "pong":

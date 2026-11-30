@@ -1,6 +1,6 @@
 import Foundation
 
-/// Simple append-only log file in the shared App Group container, since the
+/// Append-only log file in the shared App Group container, since the
 /// extension is a separate process from the main app and Mobile's own
 /// DumpLogs() ring buffer lives in whichever process calls it.
 enum SharedLog {
@@ -77,7 +77,7 @@ enum SharedLog {
     }
     static let fileName = "tunnel.log"
 
-    private static var url: URL? {
+    static var fileURL: URL? {
         FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: groupID)?
             .appendingPathComponent(fileName)
@@ -99,33 +99,59 @@ enum SharedLog {
                 memory = String(memory.suffix(ControlConfig.logLimit / 2))
             }
             onWrite?(entry, offset)
-            guard let url = url else { return }
+            guard let url = fileURL else { return }
             guard let data = entry.data(using: .utf8) else { return }
-            if FileManager.default.fileExists(atPath: url.path) {
-                if let handle = try? FileHandle(forWritingTo: url) {
-                    handle.seekToEndOfFile()
-                    handle.write(data)
-                    try? handle.close()
-                }
-            } else {
-                try? data.write(to: url)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(
+                    atPath: url.path, contents: nil,
+                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                try? handle.close()
             }
         }
     }
+
+    /// Wait for queued lines to reach disk before the tunnel extension exits.
+    static func flush() { queue.sync {} }
 
     static func clear() {
         queue.async {
             memory = ""
             totalWritten = 0
             onClear?()
-            guard let url = url else { return }
+            guard let url = fileURL else { return }
             try? "".data(using: .utf8)?.write(to: url)
         }
     }
 
-    static func read() -> String {
-        guard let url = url, let data = try? Data(contentsOf: url) else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+    static var fileSize: UInt64 {
+        guard let path = fileURL?.path,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return 0 }
+        return (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
+    static var fileModifiedAt: Date? {
+        guard let path = fileURL?.path,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        return attrs[.modificationDate] as? Date
+    }
+
+    /// Keep the UI cheap even when the retained log grows to hundreds of megabytes.
+    static func readTail(maxBytes: UInt64 = 200_000) -> String {
+        guard let url = fileURL, let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+        let end = handle.seekToEndOfFile()
+        handle.seek(toFileOffset: end > maxBytes ? end - maxBytes : 0)
+        let data = handle.readData(ofLength: Int(min(end, maxBytes)))
+        let text = String(decoding: data, as: UTF8.self)
+        // A seek into the middle of a line should never show a broken prefix.
+        if end > maxBytes, let newline = text.firstIndex(of: "\n") {
+            return String(text[text.index(after: newline)...])
+        }
+        return text
     }
 
     private static var captchaFileURL: URL? {
