@@ -24,6 +24,7 @@ struct ControlMessage: Codable {
     var v: Int = ControlConfig.version
     var type: String
     var token: String?
+    var instanceID: String?
     var build: String?
     var port: UInt16?
     var state: String?
@@ -42,7 +43,7 @@ struct ControlMessage: Codable {
     init(type: String) { self.type = type }
 
     private enum CodingKeys: String, CodingKey {
-        case v, type, token, build, port, state, streams, total, log, captcha, cmd, offsetStart, offsetEnd, ts
+        case v, type, token, instanceID, build, port, state, streams, total, log, captcha, cmd, offsetStart, offsetEnd, ts
     }
 }
 

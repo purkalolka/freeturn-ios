@@ -26,6 +26,7 @@ final class ControlServer {
     private var clients: [ObjectIdentifier: Client] = [:]
     private var port: UInt16?
     private var token = ""
+    private let instanceID = UUID().uuidString
     private var started = false
     private var pendingLog = ""
     private var pendingStart: Int?
@@ -237,6 +238,7 @@ final class ControlServer {
         let snapshot = SharedLog.snapshot()
         var message = ControlMessage(type: "snapshot")
         message.build = build
+        message.instanceID = instanceID
         message.port = port
         message.log = snapshot["log"] ?? ""
         message.offsetEnd = Int(snapshot["offset"] ?? "") ?? 0

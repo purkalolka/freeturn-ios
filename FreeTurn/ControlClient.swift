@@ -41,7 +41,8 @@ final class ControlClient: ObservableObject {
     private var buffer = Data()
     /// Absolute UTF-8 end offset of the log text currently held in `logText`.
     private var offset = 0
-    private var mirroredOffset = 0
+    private var mirroredOffset = UserDefaults.standard.integer(forKey: "logMirrorOffset")
+    private var mirroredInstanceID = UserDefaults.standard.string(forKey: "logMirrorInstanceID")
     private var receivedSnapshot = false
     private var snapshotRequested = false
     private var reconnectScheduled = false
@@ -54,7 +55,6 @@ final class ControlClient: ObservableObject {
         logText = ""
         buffer.removeAll(keepingCapacity: true)
         offset = 0
-        mirroredOffset = 0
         receivedSnapshot = false
         snapshotRequested = false
         reconnectScheduled = false
@@ -81,6 +81,7 @@ final class ControlClient: ObservableObject {
         logText = ""
         offset = 0
         mirroredOffset = 0
+        UserDefaults.standard.set(0, forKey: "logMirrorOffset")
         receivedSnapshot = false
         snapshotRequested = false
     }
@@ -266,16 +267,30 @@ final class ControlClient: ObservableObject {
             captcha = message.captcha
             tunnelState = message.state ?? tunnelState
             offset = message.offsetEnd ?? 0
+            if let instanceID = message.instanceID, instanceID != mirroredInstanceID {
+                mirroredInstanceID = instanceID
+                mirroredOffset = 0
+                UserDefaults.standard.set(instanceID, forKey: "logMirrorInstanceID")
+                UserDefaults.standard.set(0, forKey: "logMirrorOffset")
+                AppLogArchive.append("\n----- new VPN extension session -----\n")
+            }
             let snapshot = message.log ?? ""
-            if offset < mirroredOffset { mirroredOffset = 0 }
+            if offset < mirroredOffset {
+                mirroredOffset = 0
+                UserDefaults.standard.set(0, forKey: "logMirrorOffset")
+            }
             let bytes = Array(snapshot.utf8)
             let start = max(0, offset - bytes.count)
             if mirroredOffset < offset {
+                if mirroredOffset < start {
+                    AppLogArchive.append("\n[LOG] missed \(start - mirroredOffset) bytes while the app was inactive\n")
+                }
                 let skip = max(0, mirroredOffset - start)
                 if skip < bytes.count {
                     AppLogArchive.append(String(decoding: bytes[skip...], as: UTF8.self))
                 }
                 mirroredOffset = offset
+                UserDefaults.standard.set(mirroredOffset, forKey: "logMirrorOffset")
             }
         case "log":
             connected = true
@@ -303,6 +318,7 @@ final class ControlClient: ObservableObject {
             }
             offset = end
             mirroredOffset = end
+            UserDefaults.standard.set(mirroredOffset, forKey: "logMirrorOffset")
         case "state":
             connected = true
             extBuild = message.build ?? extBuild
@@ -320,6 +336,7 @@ final class ControlClient: ObservableObject {
             logText = ""
             offset = 0
             mirroredOffset = 0
+            UserDefaults.standard.set(0, forKey: "logMirrorOffset")
             AppLogArchive.clear()
             receivedSnapshot = true
             snapshotRequested = false
