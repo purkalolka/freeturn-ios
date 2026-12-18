@@ -7,6 +7,9 @@ struct ContentView: View {
     @State private var captchaURL: String?
     @State private var showLog = false
     @State private var exportFile: LogExport?
+    @State private var showVKSignIn = false
+    @State private var preparingVKSignIn = false
+    @State private var confirmPauseForSignIn = false
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     private let control = ControlClient.shared
@@ -14,11 +17,14 @@ struct ContentView: View {
     @AppStorage("clientId") private var clientId: String = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     @AppStorage("freeturnLink") private var freeturnLink: String = ""
     @AppStorage("vkLink") private var vkLink: String = ""
+    // A convenience flag only. The session itself lives in the extension's private data.
+    @AppStorage("vkSessionUsedByTunnel") private var vkSessionUsedByTunnel = false
 
-    private var canStart: Bool {
-        freeturnLink.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("freeturn://")
-            && !vkLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var connectionInput: ConnectionInput? {
+        ConnectionInput(shareLink: freeturnLink, callLink: vkLink)
     }
+
+    private var canStart: Bool { connectionInput != nil }
 
     private var durableLogURL: URL? {
         let sharedDate = SharedLog.fileModifiedAt ?? .distantPast
@@ -48,7 +54,12 @@ struct ContentView: View {
                     }
 
                     field(title: "freeturn link", placeholder: "freeturn://...", text: $freeturnLink)
-                    field(title: "VK call link", placeholder: "https://vk.com/call/join/...", text: $vkLink)
+                    if ConnectionInput.usesDirectShare(freeturnLink) {
+                        Text("Direct connection: no call link or VK sign-in needed.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    } else {
+                        field(title: "VK Calls or VK WorkSpace invite", placeholder: "Paste a call link", text: $vkLink)
+                    }
 
                     controls
 
@@ -68,6 +79,23 @@ struct ContentView: View {
             }
             .sheet(item: $exportFile) { item in
                 LogShareSheet(url: item.url)
+            }
+            .sheet(isPresented: $showVKSignIn) {
+                VKSignInView { session in
+                    vpn.start(freeturnLink: freeturnLink, vkLink: vkLink, clientId: clientId, vkSession: session)
+                }
+            }
+            .confirmationDialog("Stop this VPN to open VK?", isPresented: $confirmPauseForSignIn, titleVisibility: .visible) {
+                Button("Stop VPN and sign in") { presentVKSignIn() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("If you cancel on the VK page after stopping, the VPN stays off. You can start it again from FreeTurn.")
+            }
+            .onChange(of: vpn.coreState) { state in
+                if state == "connected" && connectionInput?.requiresVKAccount == true {
+                    vkSessionUsedByTunnel = true
+                }
+                if state == "auth_required" { vkSessionUsedByTunnel = false }
             }
         }
         .navigationViewStyle(.stack)
@@ -147,20 +175,48 @@ struct ContentView: View {
 
     private var controls: some View {
         VStack(spacing: 12) {
+            if vpn.active && vpn.coreState == "auth_required" {
+                Text("VK needs you to sign in again. FreeTurn stops the waiting tunnel before opening VK.")
+                    .font(.footnote).foregroundColor(.secondary)
+                Button { confirmPauseForSignIn = true } label: {
+                    Label("Sign in to VK and reconnect", systemImage: "person.crop.circle.badge.exclamationmark")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canStart || preparingVKSignIn)
+            }
             if vpn.active {
                 Button(role: .destructive) { vpn.stop() } label: {
                     Label("Stop VPN", systemImage: "bolt.slash.fill").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(preparingVKSignIn)
             } else {
                 Button {
-                    vpn.start(freeturnLink: freeturnLink, vkLink: vkLink, clientId: clientId)
+                    if connectionInput?.requiresVKAccount != true || vkSessionUsedByTunnel {
+                        vpn.start(freeturnLink: freeturnLink, vkLink: vkLink, clientId: clientId)
+                    } else {
+                        presentVKSignIn()
+                    }
                 } label: {
                     Label("Start VPN", systemImage: "bolt.fill").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!canStart)
+                .disabled(!canStart || !vpn.ready || vpn.starting || preparingVKSignIn)
+                if connectionInput?.requiresVKAccount == true && vkSessionUsedByTunnel {
+                    Button("Sign in with another VK account", action: presentVKSignIn)
+                        .disabled(!canStart || !vpn.ready || vpn.starting || preparingVKSignIn)
+                }
             }
+        }
+    }
+
+    private func presentVKSignIn() {
+        guard canStart, vpn.ready, !preparingVKSignIn, !vpn.starting else { return }
+        preparingVKSignIn = true
+        Task { @MainActor in
+            defer { preparingVKSignIn = false }
+            if await vpn.prepareVKSignIn() { showVKSignIn = true }
         }
     }
 
@@ -180,7 +236,8 @@ struct ContentView: View {
             Circle()
                 .fill(vpn.status == "Connected" ? Color.green : (vpn.active ? Color.orange : Color.gray))
                 .frame(width: 12, height: 12)
-            Text(vpn.status).font(.headline)
+            Text(vpn.active && vpn.coreState == "auth_required" ? "VK sign-in required" : vpn.status)
+                .font(.headline)
             Spacer()
             if vpn.active && vpn.totalStreams > 0 {
                 Text("\(vpn.streams)/\(vpn.totalStreams)")

@@ -1,0 +1,22 @@
+workflows:
+  freeturn-ios-unsigned:
+    name: FreeTurn unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    inputs:
+      build_number:
+        description: CFBundleVersion (positive integer not previously published)
+        type: number
+    environment:
+      xcode: "27.3"
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Build and verify device IPA
+        script: |
+          bash scripts/build-unsigned-ipa.sh "${{ inputs.build_number }}"
+    artifacts:
+      - build/ipa/FreeTurn-unsigned.ipa
+      - build/ipa/FreeTurn-unsigned.ipa.sha256
+      - build/ipa/FreeTurn-unsigned.build-info.txt

@@ -10,8 +10,8 @@ import Mobile
 /// same range. Newline-delimited JSON keeps the framing trivial and lets both sides evolve.
 final class ControlServer {
     /// Called on the server queue when the app asks for a reconnect or wake.
-    var onReconnect: (() -> Void)?
-    var onWake: (() -> Void)?
+    private var onReconnect: (() -> Void)?
+    private var onWake: (() -> Void)?
 
     private final class Client {
         let connection: NWConnection
@@ -38,10 +38,12 @@ final class ControlServer {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
     }
 
-    func start(token: String) {
+    func start(token: String, onReconnect: @escaping () -> Void, onWake: @escaping () -> Void) {
         queue.async {
-            if !token.isEmpty { self.token = token }
             guard !self.started else { return }
+            if !token.isEmpty { self.token = token }
+            self.onReconnect = onReconnect
+            self.onWake = onWake
             self.started = true
             self.bind(from: ControlConfig.portRange.lowerBound)
             self.startTimers()
@@ -51,6 +53,8 @@ final class ControlServer {
     func stop() {
         queue.async {
             self.started = false
+            self.onReconnect = nil
+            self.onWake = nil
             self.listener?.cancel()
             self.listener = nil
             self.flushTimer?.cancel(); self.flushTimer = nil

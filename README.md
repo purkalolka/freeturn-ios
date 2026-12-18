@@ -13,7 +13,7 @@ iOS-клиент для [free-turn-proxy](https://github.com/purkalolka/free-tur
 Приложение принимает два значения:
 
 - `freeturn://...` — share-ссылка (peer, ключ обфускации, WireGuard/AmneziaWG-конфиг внутри);
-- ссылка на звонок VK.
+- ссылка на звонок VK или гостевое приглашение VK WorkSpace. Для `freeturn://` ссылки с провайдером `direct` ссылка на звонок не нужна.
 
 Сборка — GitHub Actions (`iOS unsigned IPA`): собирает `Mobile.xcframework` из ядра
 `purkalolka/free-turn-proxy`, архивирует приложение без подписи и публикует `FreeTurn-unsigned.ipa`
@@ -83,3 +83,29 @@ merge ядра в `main` верните `core_ref=main`.
 `Shared/Redactor.swift`: share-ссылки `freeturn://`, ссылки VK, captcha URL, токены и
 session id в query-параметрах и JSON-телах заменяются на `<redacted>`. В репозитории нет
 ни реальных ссылок, ни логов устройств.
+
+## Сборка unsigned IPA без GitHub Actions
+
+Нужны macOS с полным Xcode и iOS SDK, Git и XcodeGen. Для ручной сборки
+на Codemagic выберите workflow **FreeTurn unsigned IPA**, точную ветку обновления
+и новый целочисленный `build_number`. Workflow не запускается по пушу,
+не публикует релизы и не требует сертификатов подписи.
+
+На macOS тот же процесс запускается командой:
+
+```sh
+bash scripts/build-unsigned-ipa.sh 40
+```
+
+Скрипт собирает содержимое текущего коммита (не локальные правки), сверяет
+SHA-256 архива ядра из `core-release.lock` и проверяет arm64-бандлы приложения
+и двух расширений. Артефакты: `build/ipa/FreeTurn-unsigned.ipa`,
+файл SHA-256 и сведения о коммитах и версии Xcode.
+
+Ядро `v5.1.0-p1` — это версия ядра из Android-релиза `v6.0.0-mvp.1`,
+а не версия iOS-приложения. Для этого стека нужен совместимый сервер. Для VK
+Calls приложение может запросить ручной вход в VK. WorkSpace использует только
+разрешённое гостевое приглашение. Direct подключается к FreeTurn-серверу без
+звонка, если режим явно задан в share-ссылке.
+IPA **не подписан**: для установки и реальной проверки VPN на устройстве
+нужны подпись и provisioning profiles с нужными entitlements.

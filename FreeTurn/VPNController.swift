@@ -16,6 +16,11 @@ final class VPNController: ObservableObject {
     @Published var ipcStatus = "not queried yet"
     @Published var totalStreams = 0
     @Published var extGroup = "unknown"
+    @Published private(set) var coreState = "idle"
+    @Published private(set) var starting = false
+    @Published private(set) var ready = false
+    private var enableOnDemandAfterConnect = false
+    private var onDemandTask: Task<Void, Never>?
     private var ipcStreamsAt: Date?
 
     private var manager: NETunnelProviderManager?
@@ -31,32 +36,53 @@ final class VPNController: ObservableObject {
 
     private func load() async {
         let managers = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
+        // Never edit or stop an unrelated tunnel manager if this app is re-signed.
         manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == extensionBundleId }
-            ?? managers.first
         refreshStatus()
+        ready = true
     }
 
     /// Builds the relay+tunnel JSON config from the freeturn:// share link and the VK call
     /// link (the Go core does the parsing), then starts the system VPN via the
     /// packet-tunnel extension.
-    func start(freeturnLink: String, vkLink: String, clientId: String) {
+    func start(freeturnLink: String, vkLink: String, clientId: String, vkSession: VKSessionInput? = nil) {
+        guard ready, !active, !starting else { return }
+        guard let input = ConnectionInput(shareLink: freeturnLink, callLink: vkLink) else {
+            lastError = "Use a FreeTurn share link with a matching VK Calls or VK WorkSpace invite."
+            return
+        }
         var err: NSError?
-        let configJSON = MobileConfigFromLink(freeturnLink, vkLink, clientId, &err)
+        let parsedJSON = MobileConfigFromLink(input.shareLink, input.callArgument, clientId, &err)
         if let err = err {
-            lastError = err.localizedDescription
+            lastError = Redactor.redact(err.localizedDescription)
+            return
+        }
+        guard let configJSON = input.normalizedCoreJSON(parsedJSON) else {
+            lastError = "The share link could not be translated for the selected connection mode."
+            return
+        }
+        let validation = MobileValidateConfig(configJSON)
+        guard validation.isEmpty else {
+            lastError = Redactor.redact(validation)
             return
         }
         guard let data = configJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let proxy = obj["proxy"] as? [String: Any], proxy["mode"] as? String == "udp",
               let tunnel = obj["tunnel"] as? [String: Any],
+              let tunnelMode = tunnel["mode"] as? String,
+              tunnelMode == "wg" || tunnelMode == "awg",
               let wgText = tunnel["config"] as? String, !wgText.isEmpty else {
-            lastError = "freeturn link has no WireGuard config"
+            lastError = "The share link must contain a UDP WireGuard or AmneziaWG tunnel."
             return
         }
         let mtu = tunnel["mtu"] as? Int ?? 1280
         lastError = nil
+        coreState = "connecting"
+        starting = true
 
         Task {
+            defer { starting = false }
             let m = manager ?? NETunnelProviderManager()
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = extensionBundleId
@@ -77,7 +103,10 @@ final class VPNController: ObservableObject {
             // Bring the tunnel back by itself after a crash, jetsam or reboot: an extension
             // cannot restart its own process, and without an on-demand rule iOS leaves the
             // VPN down until the user opens the app again.
-            m.isOnDemandEnabled = true
+            // Don't let iOS race ahead of this explicit start (with its optional
+            // VK session and failure-marker reset). Arm on-demand after core success.
+            enableOnDemandAfterConnect = true
+            m.isOnDemandEnabled = false
             let keepAlive = NEOnDemandRuleConnect()
             keepAlive.interfaceTypeMatch = .any
             m.onDemandRules = [keepAlive]
@@ -85,10 +114,15 @@ final class VPNController: ObservableObject {
                 try await m.saveToPreferences()
                 try await m.loadFromPreferences()
                 self.manager = m
-                try m.connection.startVPNTunnel()
+                var options = input.requiresVKAccount ? (vkSession?.startOptions ?? [:]) : [:]
+                options["freeTurnUserInitiated"] = NSNumber(value: true)
+                try m.connection.startVPNTunnel(options: options)
             } catch {
-                self.status = "Error: \(error.localizedDescription)"
-                self.lastError = error.localizedDescription
+                enableOnDemandAfterConnect = false
+                coreState = "idle"
+                let message = Redactor.redact(error.localizedDescription)
+                self.status = "Error: \(message)"
+                self.lastError = message
             }
         }
     }
@@ -106,6 +140,8 @@ final class VPNController: ObservableObject {
         do {
             try session.sendProviderMessage(Data([1])) { [weak self] reply in
                 Task { @MainActor in
+                    guard self?.manager?.connection === session,
+                          session.status != .disconnected, session.status != .invalid else { return }
                     guard let reply = reply else { self?.ipcStatus = "extension replied with nothing"; return }
                     guard let obj = try? JSONSerialization.jsonObject(with: reply) as? [String: String] else {
                         self?.ipcStatus = "unreadable reply (\(reply.count) bytes)"
@@ -114,6 +150,9 @@ final class VPNController: ObservableObject {
                     self?.remoteLog = obj["log"] ?? ""
                     let c = obj["captcha"] ?? ""
                     self?.remoteCaptcha = c.isEmpty ? nil : c
+                    if let state = obj["state"], self?.control.connected != true {
+                        self?.updateCoreState(state)
+                    }
                     self?.streams = Int(obj["streams"] ?? "") ?? 0
                     self?.totalStreams = Int(obj["total"] ?? "") ?? 0
                     self?.ipcStreamsAt = obj["total"] != nil ? Date() : nil
@@ -157,6 +196,23 @@ final class VPNController: ObservableObject {
         extBuild = control.extBuild
         // The control channel is authoritative while it is up, including "captcha cleared".
         remoteCaptcha = control.captcha
+        updateCoreState(control.tunnelState)
+    }
+
+    private func updateCoreState(_ state: String) {
+        guard active && state != "?" else { return }
+        coreState = state
+        guard state == "connected", enableOnDemandAfterConnect, let m = manager else { return }
+        enableOnDemandAfterConnect = false
+        onDemandTask = Task {
+            do {
+                m.isOnDemandEnabled = true
+                try await m.saveToPreferences()
+            } catch {
+                m.isOnDemandEnabled = false
+                lastError = "Connected, but automatic reconnection could not be enabled."
+            }
+        }
     }
 
     var controlStatus: String {
@@ -204,15 +260,42 @@ final class VPNController: ObservableObject {
     }
 
     func stop() {
-        Task {
-            if let m = manager {
-                // Disable on-demand first, otherwise iOS immediately reconnects the tunnel
-                // that is being stopped.
-                m.isOnDemandEnabled = false
-                try? await m.saveToPreferences()
+        Task { _ = await disableOnDemandAndStop() }
+    }
+
+    /// The app's WebKit traffic would go through the waiting/rejected tunnel.
+    /// Sign in on the ordinary network only after iOS confirms this VPN stopped.
+    func prepareVKSignIn() async -> Bool {
+        guard ready, !starting, await disableOnDemandAndStop() else { return false }
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while let connection = manager?.connection,
+              connection.status != .disconnected && connection.status != .invalid {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                lastError = "VPN did not stop in time. Stop it and try VK sign-in again."
+                return false
             }
-            manager?.connection.stopVPNTunnel()
+            do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return false }
         }
+        return true
+    }
+
+    private func disableOnDemandAndStop() async -> Bool {
+        enableOnDemandAfterConnect = false
+        await onDemandTask?.value
+        onDemandTask = nil
+        guard let m = manager else { return true }
+        if m.isOnDemandEnabled {
+            m.isOnDemandEnabled = false
+            do {
+                try await m.saveToPreferences()
+            } catch {
+                m.isOnDemandEnabled = true
+                lastError = "Could not disable automatic reconnection. Try stopping VPN again."
+                return false
+            }
+        }
+        m.connection.stopVPNTunnel()
+        return true
     }
 
     @objc private func statusChanged() { refreshStatus() }
@@ -229,7 +312,10 @@ final class VPNController: ObservableObject {
         case .reasserting:   status = "Reasserting…";  active = true
         default:             status = "Disconnected";  active = false
         }
-        if conn.status == .disconnected { streams = 0; totalStreams = 0 }
+        if conn.status == .disconnected || conn.status == .invalid {
+            streams = 0; totalStreams = 0
+            coreState = "idle"
+        }
         if conn.status == .disconnected, #available(iOS 16.0, *) {
             conn.fetchLastDisconnectError { [weak self] err in
                 guard let err = err else { return }

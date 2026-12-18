@@ -1,19 +1,9 @@
 import Foundation
 
-/// Keeps a long-running tunnel healthy while the app is not running.
-///
-/// The core can now recycle a single dead stream (`MobileEnsureStreams`) instead of
-/// rebuilding the whole relay, so the controller prefers that for partial loss and keeps a
-/// full `MobileReconnect` for signals that mean the entire path is gone (network handover,
-/// black-holed traffic, a stuck connect). A full reconnect costs a credential fetch plus
-/// twelve handshakes; a per-stream restart costs one.
-///
-/// Recovery is driven by progress, not by a fixed timer: a started attempt is never
-/// interrupted, and only a sustained lack of progress escalates.
-///
-/// All methods must be called on the provider's serial work queue.
+/// Runs in the packet-tunnel extension, not in the app. Core 5.1 owns retries for each
+/// relay stream; the extension recycles the whole path only for persistent failures,
+/// then escalates to a bounded hard restart. All calls are on the provider's work queue.
 final class RecoveryController {
-
     struct Snapshot {
         var state = "idle"
         var streams = 0
@@ -22,411 +12,421 @@ final class RecoveryController {
         var txTotal: Int64 = 0
         var rxRate: Int64 = 0
         var txRate: Int64 = 0
-        /// Seconds since the last WireGuard handshake, -1 when there was none.
+        /// Seconds since the last WireGuard handshake, -1 if unavailable.
         var handshakeAge: Int64 = -1
     }
 
     enum Phase: String {
-        case idle
-        case healthy
-        case waiting
-        case recovering
-        case backingOff
-        case captcha
-        case failed
+        case idle, healthy, waiting, recovering, backingOff, offline, authentication, captcha, failed
     }
 
     struct Policy {
-        /// No streams at all while the session claims to be connected.
         var emptyGrace: TimeInterval = 3
-        /// At least half of the streams are gone.
         var severeGrace: TimeInterval = 10
-        /// A single stream or two missing; per-stream re-dial may still fix it.
         var partialGrace: TimeInterval = 20
-        /// Outbound traffic with no inbound reply at all.
         var blackholeGrace: TimeInterval = 8
-        /// A single request must not look like a black hole: require real volume.
         var blackholeMinTxBytes: Int64 = 4096
-        /// No progress at all for this long means the attempt will not converge.
         var recoveryDeadline: TimeInterval = 75
-        /// Uninterrupted health that resets the escalation ladder.
+        var recoverySettle: TimeInterval = 10
         var healthyReset: TimeInterval = 300
-        /// A core that neither connects nor errors for this long is stuck.
         var connectingGrace: TimeInterval = 180
-        /// WireGuard rekeys under traffic every 120 s; older means the data plane is dead.
         var handshakeStale: Int64 = 140
-        /// Backoff before the next escalation, seconds; the last value repeats.
         var backoff: [TimeInterval] = [5, 15, 30, 60, 120]
-        var maxStreams = 2
         var maxReconnect = 2
         var maxHard = 2
     }
 
-    private enum Action: Equatable {
-        case streams
-        case reconnect
-        case hard
-        case giveUp
+    private enum Action: String {
+        case reconnect, hard, giveUp
     }
 
     var policy = Policy()
-
-    /// Restart only the stalled streams (cheap, no session or tunnel disruption).
-    var streamRecovery: ((String) -> Int)?
-    /// Rebuild all TURN allocations and DTLS sessions, keeping the tunnel and WireGuard keys.
+    /// Rebuild TURN allocations or rebind the direct core; keep the TUN and peer keys.
     var reconnect: ((String) -> Void)?
-    /// Stop the Go session and start it again on a fresh tun fd.
+    /// Stop the Go session and start it on a fresh duplicate of the provider's TUN fd.
     var hardRecovery: ((String) -> Void)?
-    /// Nothing worked: cancel the tunnel and let on-demand start a fresh process.
     var giveUp: ((String) -> Void)?
-    /// Called on phase changes only; `detail` is meant for the log.
     var phaseChanged: ((Phase, String) -> Void)?
 
-    private(set) var phase: Phase = .idle
-    private var running = false
-    private var startedAt = Date()
+    private let monotonicNow: () -> TimeInterval
+    private let jitter: () -> Double
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         jitter: @escaping () -> Double = { Double.random(in: 0.85...1.15) }) {
+        monotonicNow = now
+        self.jitter = jitter
+    }
 
-    private var lastStreams = 0
-    private var lastRx: Int64 = 0
-    private var lastTx: Int64 = 0
-    private var lastState = "connecting"
-    private var streamsChangedAt = Date()
-    private var rxChangedAt = Date()
-    /// Bytes sent since the last inbound packet; reset whenever anything is received.
-    private var txSinceRx: Int64 = 0
-    private var connectingSince: Date?
-    private var healthySince: Date?
-    private var recoveringSince: Date?
-    private var lastProgressAt: Date?
-    private var backoffUntil: Date?
-    private var pending: Action?
-    private var attempts = 0
-    private var streamAttempts = 0
+    private(set) var phase: Phase = .idle
+    var isRecovering: Bool { progressPhase == .recovering || progressPhase == .backingOff }
+    var canProbeOnWake: Bool { running && pausedAt == nil && !isRecovering && phase != .failed }
+
+    private var running = false
+    private var online = true
+    private var sleeping = false
+    private var userPause: Phase?
+    private var pausedAt: TimeInterval?
+    private var pausedDuration: TimeInterval = 0
+    private var activeTime: TimeInterval { (pausedAt ?? monotonicNow()) - pausedDuration }
+    private var progressPhase: Phase = .idle
+    private var progressDetail = ""
+    private var pendingPath: String?
+
+    private var startedAt: TimeInterval = 0
+    private var last = Snapshot(state: "connecting")
+    private var streamsChangedAt: TimeInterval = 0
+    private var inboundAt: TimeInterval?
+    private var demandAt: TimeInterval?
+    private var unansweredAt: TimeInterval?
+    private var unansweredBytes: Int64 = 0
+    private var connectingSince: TimeInterval?
+    private var healthySince: TimeInterval?
+    private var recoveringSince: TimeInterval?
+    private var lastProgressAt: TimeInterval?
+    private var recoverySawChange = false
+    private var backoffUntil: TimeInterval?
+    private var pendingAction: Action?
     private var reconnectAttempts = 0
     private var hardAttempts = 0
-    private var lastAction: Action = .streams
-    private var lastTriggerAt = Date.distantPast
-    private var lastDemandAt = Date.distantPast
-    private var lastDetail = ""
-
-    var isRecovering: Bool { phase == .recovering || phase == .backingOff }
-
-    // MARK: - Lifecycle
+    private var lastAction: Action = .reconnect
+    private var lastTriggerAt: TimeInterval = -.infinity
 
     func start() {
         running = true
-        startedAt = Date()
-        phase = .idle
-        lastStreams = 0
-        lastRx = 0
-        lastTx = 0
-        // Not "idle": the session is starting, and a soft action must not be promoted to a
-        // full restart just because no tick has run yet.
-        lastState = "connecting"
+        online = true
+        sleeping = false
+        userPause = nil
+        pausedAt = nil
+        pausedDuration = 0
+        pendingPath = nil
+        startedAt = activeTime
+        last = Snapshot(state: "connecting")
         streamsChangedAt = startedAt
-        rxChangedAt = startedAt
-        txSinceRx = 0
+        inboundAt = nil
+        clearDemand()
         connectingSince = nil
         healthySince = nil
         recoveringSince = nil
         lastProgressAt = nil
-        backoffUntil = nil
-        pending = nil
-        attempts = 0
-        streamAttempts = 0
-        reconnectAttempts = 0
-        hardAttempts = 0
-        lastAction = .streams
-        lastTriggerAt = .distantPast
-        lastDemandAt = .distantPast
-        lastDetail = ""
+        recoverySawChange = false
+        resetLadder()
+        lastTriggerAt = -.infinity
+        setProgress(.idle, "")
     }
 
     func stop() {
         running = false
-        phase = .idle
-        pending = nil
-        backoffUntil = nil
+        pendingPath = nil
+        sleeping = false
+        userPause = nil
+        pausedAt = nil
+        online = true
+        resetLadder()
+        setProgress(.idle, "")
     }
 
-    // MARK: - External events
-
-    /// Ignore the sleep interval when measuring a stalled stream or a black hole.
-    /// The Go core separately probes TURN liveness after a long sleep.
-    func noteWake() {
-        guard running else { return }
-        let now = Date()
-        streamsChangedAt = now
-        rxChangedAt = now
-        txSinceRx = 0
-    }
-
-    /// Going to sleep freezes every timer, so the gap afterwards is not a stall.
+    /// Keep attempts and backoff intact while the OS suspends the extension. A resumed
+    /// timer must not take the time spent asleep for evidence that the tunnel is stalled.
     func noteSleep() {
         guard running else { return }
-        let now = Date()
-        streamsChangedAt = now
-        rxChangedAt = now
-        setPhase(phase, "device is going to sleep")
+        sleeping = true
+        updatePause()
     }
 
-    /// The physical path changed (Wi-Fi <-> cellular): every TURN socket is dead.
-    func notePathChange(_ key: String) {
-        guard running, !isRecovering, phase != .failed else { return }
-        guard lastState == "connected" || (lastState == "connecting" && lastStreams > 0) else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastTriggerAt) > 3 else { return }
-        trigger(.reconnect, reason: "network path \(key)", now: now)
-    }
-
-    /// Explicit request from the app (the "Reconnect" button in the log view).
-    func requestSoftRecovery(_ reason: String) {
-        guard running, !isRecovering, phase != .failed else { return }
-        let now = Date()
-        lastTriggerAt = now
-        perform(.reconnect, reason: reason, now: now)
-    }
-
-    // MARK: - Main tick
-
-    func tick(_ s: Snapshot) {
+    func noteWake() {
         guard running else { return }
-        let now = Date()
-        let streamsGrew = s.streams > lastStreams
-        let rxGrew = s.rxTotal > lastRx
-        let txDelta = max(0, s.txTotal - lastTx)
-        updateTrackers(s, now, txDelta: txDelta, rxGrew: rxGrew)
-        if (streamsGrew || rxGrew) && phase == .recovering {
-            lastProgressAt = now
-        }
+        sleeping = false
+        updatePause()
+        streamsChangedAt = activeTime
+        clearDemand()
+    }
 
-        if s.state == "captcha" {
-            if phase != .captcha { setPhase(.captcha, "manual captcha pending") }
+    /// Called only for a settled physical-path availability event. Returning on the
+    /// same Wi-Fi/cellular interface after a loss still invalidates the old sockets.
+    func noteConnectivity(_ available: Bool) {
+        guard running, online != available else { return }
+        online = available
+        updatePause()
+        if available {
+            pendingPath = "physical network restored"
+            streamsChangedAt = activeTime
+            clearDemand()
+        } else {
+            // An offline period is not health and doesn't repay the retry budget.
+            healthySince = nil
+        }
+    }
+
+    func notePathChange(_ key: String) {
+        guard running, progressPhase != .failed else { return }
+        pendingPath = "network path \(key)"
+    }
+
+    func requestSoftRecovery(_ reason: String) {
+        guard running, pausedAt == nil, !isRecovering, progressPhase != .failed else { return }
+        let now = activeTime
+        guard now - lastTriggerAt >= 3 else { return }
+        // A manual reconnect covers a pending physical path notification too.
+        pendingPath = nil
+        trigger(.reconnect, reason: reason, now: now)
+    }
+
+    // MARK: - Observe
+
+    func tick(_ snapshot: Snapshot) {
+        guard running, progressPhase != .failed else { return }
+        // A terminal core error is not stalled transport. Android stops here instead
+        // of restarting credentials or the same invalid session in a loop.
+        if snapshot.state == "error" {
+            userPause = nil
+            perform(.giveUp, reason: "core reported a terminal error", now: activeTime)
             return
         }
+        let wasPaused = pausedAt != nil
+        switch snapshot.state {
+        case "auth_required": userPause = .authentication
+        case "captcha": userPause = .captcha
+        default: userPause = nil
+        }
+        updatePause()
+        if wasPaused, pausedAt == nil, progressPhase == .recovering,
+           snapshot.state == "connected", last.state != "connected" {
+            // A real core transition while the user was authenticating is progress,
+            // not the unchanged pre-reconnect snapshot.
+            recoverySawChange = true
+            lastProgressAt = activeTime
+        }
+        if wasPaused || pausedAt != nil {
+            // The core can still retry or change counters while we're paused. Rebase;
+            // otherwise its offline/authorization bytes masquerade as fresh progress.
+            last = snapshot
+            streamsChangedAt = activeTime
+            clearDemand()
+            connectingSince = nil
+        }
+        guard pausedAt == nil else { return }
 
-        switch phase {
+        let now = activeTime
+        let rxGrew = snapshot.rxTotal > last.rxTotal
+        let streamsGrew = snapshot.streams > last.streams
+        let txDelta = snapshot.txTotal >= last.txTotal ? snapshot.txTotal - last.txTotal : 0
+        if snapshot.streams != last.streams { streamsChangedAt = now }
+        if snapshot.rxTotal < last.rxTotal || snapshot.txTotal < last.txTotal {
+            inboundAt = nil
+            clearDemand()
+        }
+        if rxGrew {
+            inboundAt = now
+            unansweredBytes = 0
+            unansweredAt = nil
+        } else if txDelta > 0 {
+            unansweredAt = unansweredAt ?? now
+            unansweredBytes += min(txDelta, Int64.max - unansweredBytes)
+        }
+        if txDelta > 0 || snapshot.txRate > 0 { demandAt = now }
+        let demand = demandAt.map { now - $0 < 60 } ?? false
+        if snapshot.state == "connecting" { connectingSince = connectingSince ?? now }
+        else { connectingSince = nil }
+
+        if progressPhase == .recovering {
+            if streamsGrew || rxGrew { lastProgressAt = now }
+            if snapshot.state != "connected" || snapshot.streams < last.streams || rxGrew {
+                recoverySawChange = true
+            }
+        }
+        last = snapshot
+
+        switch progressPhase {
         case .recovering:
-            checkRecovery(s, now)
+            checkRecovery(snapshot, now: now)
             return
         case .backingOff:
-            if let until = backoffUntil, now < until { return }
-            backoffUntil = nil
-            performPending(now)
+            guard let until = backoffUntil, let next = pendingAction else { return }
+            // If the core healed by itself during backoff, don't interrupt it.
+            if pendingPath == nil && isConverged(snapshot) && rxGrew {
+                pendingAction = nil
+                backoffUntil = nil
+                markHealthy(snapshot, now: now)
+            } else if now >= until {
+                pendingAction = nil
+                backoffUntil = nil
+                pendingPath = nil
+                perform(next, reason: "after backoff", now: now)
+            }
             return
-        case .failed:
-            return
-        case .idle, .healthy, .waiting, .captcha:
+        default:
             break
         }
 
-        if s.state == "error" {
-            trigger(.hard, reason: "session error", now: now)
+        if let path = pendingPath, now - lastTriggerAt >= 3 {
+            pendingPath = nil
+            trigger(.reconnect, reason: path, now: now)
             return
         }
-        if s.state == "idle" {
-            if now.timeIntervalSince(startedAt) > 10 {
-                trigger(.hard, reason: "session died", now: now)
+        if snapshot.state == "idle" {
+            if now - startedAt >= 10 { trigger(.hard, reason: "session ended", now: now) }
+            return
+        }
+        if snapshot.state == "connecting" {
+            // Direct WireGuard can report 1/1 while waiting for the first real traffic
+            // to initiate a handshake. Don't force idle direct peers into a restart loop.
+            if let since = connectingSince, now - since >= policy.connectingGrace,
+               snapshot.streams == 0 || demand {
+                trigger(.reconnect, reason: "stuck connecting \(Int(now - since))s", now: now)
             }
             return
         }
-        if s.state == "connecting" {
-            if let since = connectingSince, now.timeIntervalSince(since) > policy.connectingGrace {
-                trigger(.reconnect, reason: "stuck connecting \(Int(now.timeIntervalSince(since)))s", now: now)
-            }
-            return
-        }
+        guard snapshot.state == "connected" else { return }
 
-        let demand = txDelta > 0 || s.txRate > 0 || now.timeIntervalSince(lastDemandAt) < 60
-
-        // Outbound traffic with no inbound reply: the whole path is black-holed, a
-        // per-stream restart cannot help.
-        if txSinceRx >= policy.blackholeMinTxBytes {
-            let quiet = now.timeIntervalSince(rxChangedAt)
-            if quiet >= policy.blackholeGrace {
-                trigger(.reconnect, reason: "tx \(txSinceRx)B without rx for \(Int(quiet))s", now: now)
-                return
-            }
-        }
-
-        let converged = s.total > 0 && s.streams >= s.total
-        if converged {
-            let handshakeStale = s.handshakeAge >= 0 && s.handshakeAge > policy.handshakeStale
-            if handshakeStale && demand {
-                trigger(.reconnect, reason: "handshake age \(s.handshakeAge)s with traffic", now: now)
-                return
-            }
-            let healthyFrom = healthySince ?? now
-            healthySince = healthyFrom
-            if now.timeIntervalSince(healthyFrom) >= policy.healthyReset {
-                resetLadder()
-            }
-            // Detail is deliberately stable: it is logged on phase changes only.
-            setPhase(.healthy, "streams \(s.streams)/\(s.total)")
+        if unansweredBytes >= policy.blackholeMinTxBytes, let since = unansweredAt,
+           now - since >= policy.blackholeGrace {
+            trigger(.reconnect, reason: "tx \(unansweredBytes)B without rx for \(Int(now - since))s", now: now)
             return
         }
 
+        if isConverged(snapshot) {
+            if snapshot.handshakeAge > policy.handshakeStale && demand {
+                trigger(.reconnect, reason: "stale handshake with traffic", now: now)
+            } else {
+                markHealthy(snapshot, now: now)
+            }
+            return
+        }
         healthySince = nil
-        let stalled = now.timeIntervalSince(streamsChangedAt)
-        let grace: TimeInterval
-        if s.streams == 0 {
-            grace = policy.emptyGrace
-        } else if s.streams * 2 <= s.total {
-            grace = policy.severeGrace
+        guard snapshot.total > 0 else { return }
+
+        let inboundRecently = inboundAt.map { now - $0 < policy.partialGrace } ?? false
+        let stalled = now - streamsChangedAt
+        if snapshot.streams == 0 && stalled >= policy.emptyGrace {
+            trigger(.reconnect, reason: "no live streams", now: now)
+        } else if snapshot.streams <= snapshot.total / 2 && stalled >= policy.severeGrace,
+                  demand && !inboundRecently {
+            trigger(.reconnect, reason: "most relay streams stalled with traffic", now: now)
         } else {
-            grace = policy.partialGrace
-        }
-        if stalled >= grace {
-            trigger(.streams, reason: "streams \(s.streams)/\(s.total) stalled \(Int(stalled))s", now: now)
+            // A missing stream alone isn't a reason to interrupt the streams that work.
+            setProgress(.waiting, "core redial pending; \(snapshot.streams)/\(snapshot.total) streams")
         }
     }
 
-    // MARK: - Decision making
+    // MARK: - Decide
 
-    private func trigger(_ preferred: Action, reason: String, now: Date) {
-        guard running, !isRecovering, phase != .failed else { return }
-        // The same bad tick must not produce two recoveries.
-        guard now.timeIntervalSince(lastTriggerAt) > 2 else { return }
-        var action = preferred
-        // A per-stream restart cannot revive a session that is gone, and cannot help while
-        // the first connect has not produced a stream yet.
-        if lastState == "error" || lastState == "idle" {
-            action = .hard
-        } else if lastState == "connecting", action == .streams {
-            action = .reconnect
-        }
-        if action == .streams, streamAttempts >= policy.maxStreams {
-            action = .reconnect
-        }
+    private func trigger(_ preferred: Action, reason: String, now: TimeInterval) {
+        guard now - lastTriggerAt >= 3 else { return }
+        let needsHard = last.state == "idle"
+        perform(allowedAction(needsHard ? .hard : preferred), reason: reason, now: now)
+    }
+
+    private func allowedAction(_ preferred: Action) -> Action {
+        if preferred == .reconnect && reconnectAttempts < policy.maxReconnect { return .reconnect }
+        if preferred != .giveUp && hardAttempts < policy.maxHard { return .hard }
+        return .giveUp
+    }
+
+    private func perform(_ action: Action, reason: String, now: TimeInterval) {
         lastTriggerAt = now
-        perform(action, reason: reason, now: now)
-    }
-
-    private func perform(_ action: Action, reason: String, now: Date) {
-        switch action {
-        case .streams:
-            streamAttempts += 1
-            attempts += 1
-            let restarted = streamRecovery?(reason) ?? 0
-            if restarted == 0 {
-                // A down stream is already being redialed by the core. EnsureStreams
-                // only restarts still-up streams with stale RX; waiting in .recovering
-                // for 75 seconds here would claim progress for an action that did nothing.
-                streamsChangedAt = now
-                setPhase(.waiting, "core redial pending; no stalled allocation to recycle")
-                return
-            }
-            beginRecovery(action: .streams, label: "streams", reason: reason, now: now)
-        case .reconnect:
-            reconnectAttempts += 1
-            attempts += 1
-            beginRecovery(action: .reconnect, label: "reconnect", reason: reason, now: now)
-            reconnect?(reason)
-        case .hard:
-            hardAttempts += 1
-            attempts += 1
-            beginRecovery(action: .hard, label: "hard", reason: reason, now: now)
-            hardRecovery?(reason)
-        case .giveUp:
-            pending = nil
-            setPhase(.failed, "giving up: \(reason)")
+        if action == .giveUp {
+            pendingPath = nil
+            setProgress(.failed, "giving up: \(reason)")
             giveUp?(reason)
+            return
         }
-    }
 
-    private func beginRecovery(action: Action, label: String, reason: String, now: Date) {
         lastAction = action
         recoveringSince = now
         lastProgressAt = now
-        // Fresh windows: the previous stall must not be counted against the new attempt.
+        recoverySawChange = false
+        healthySince = nil
         streamsChangedAt = now
-        rxChangedAt = now
-        txSinceRx = 0
-        setPhase(.recovering, "\(label): \(reason)")
+        clearDemand()
+        setProgress(.recovering, "\(action.rawValue): \(reason)")
+        if action == .reconnect {
+            reconnectAttempts += 1
+            reconnect?(reason)
+        } else {
+            hardAttempts += 1
+            hardRecovery?(reason)
+        }
     }
 
-    private func checkRecovery(_ s: Snapshot, _ now: Date) {
-        guard let since = recoveringSince else {
-            setPhase(.healthy, "recovery state without a start time")
-            return
-        }
-        if s.total > 0 && s.streams >= s.total {
-            // Give the core a moment to drop the old allocations first, otherwise a
-            // reconnect that has not started yet looks like an immediate success.
-            guard now.timeIntervalSince(since) > 10 else { return }
+    private func checkRecovery(_ snapshot: Snapshot, now: TimeInterval) {
+        guard let since = recoveringSince else { return }
+        // Immediately after the request, an old healthy snapshot can still be in the
+        // core. It takes actual transition or inbound progress before calling it fixed.
+        if isConverged(snapshot), recoverySawChange, now - since >= policy.recoverySettle {
             recoveringSince = nil
-            healthySince = now
-            resetLadder()
-            setPhase(.healthy, "recovered in \(Int(now.timeIntervalSince(since)))s, streams \(s.streams)/\(s.total)")
+            markHealthy(snapshot, now: now)
             return
         }
-        let last = max(since, lastProgressAt ?? since)
-        guard now.timeIntervalSince(last) >= policy.recoveryDeadline else { return }
+        guard now - max(since, lastProgressAt ?? since) >= policy.recoveryDeadline else { return }
         recoveringSince = nil
-        escalate(now)
+        let preferred: Action = lastAction == .hard || snapshot.state == "idle"
+            ? .hard : .reconnect
+        let next = allowedAction(preferred)
+        let attempts = reconnectAttempts + hardAttempts
+        let position = max(0, min(attempts - 1, policy.backoff.count - 1))
+        let base = policy.backoff.isEmpty ? 0 : policy.backoff[position]
+        let delay = max(0, base * jitter())
+        pendingAction = next
+        backoffUntil = now + delay
+        setProgress(.backingOff, "\(next.rawValue) in \(Int(delay))s")
     }
 
-    private func escalate(_ now: Date) {
-        let action: Action
-        switch lastAction {
-        case .streams:
-            action = reconnectAttempts < policy.maxReconnect ? .reconnect
-                : (hardAttempts < policy.maxHard ? .hard : .giveUp)
-        case .reconnect, .hard:
-            action = hardAttempts < policy.maxHard ? .hard : .giveUp
-        case .giveUp:
-            action = .giveUp
-        }
-        pending = action
-        let index = min(attempts, policy.backoff.count - 1)
-        let delay = policy.backoff[index] * Double.random(in: 0.85...1.15)
-        backoffUntil = now.addingTimeInterval(delay)
-        setPhase(.backingOff, "\(action) in \(Int(delay))s")
+    private func isConverged(_ snapshot: Snapshot) -> Bool {
+        snapshot.state == "connected" && snapshot.total > 0 && snapshot.streams >= snapshot.total
     }
 
-    private func performPending(_ now: Date) {
-        guard let action = pending else { return }
-        pending = nil
-        perform(action, reason: "after backoff", now: now)
+    private func markHealthy(_ snapshot: Snapshot, now: TimeInterval) {
+        let since = healthySince ?? now
+        healthySince = since
+        if now - since >= policy.healthyReset { resetLadder() }
+        setProgress(.healthy, "streams \(snapshot.streams)/\(snapshot.total)")
     }
 
     private func resetLadder() {
-        attempts = 0
-        streamAttempts = 0
         reconnectAttempts = 0
         hardAttempts = 0
-        pending = nil
+        pendingAction = nil
         backoffUntil = nil
     }
 
-    // MARK: - Bookkeeping
-
-    private func updateTrackers(_ s: Snapshot, _ now: Date, txDelta: Int64, rxGrew: Bool) {
-        if s.streams != lastStreams {
-            lastStreams = s.streams
-            streamsChangedAt = now
-        }
-        if rxGrew {
-            lastRx = s.rxTotal
-            rxChangedAt = now
-            txSinceRx = 0
-        } else {
-            lastRx = s.rxTotal
-            txSinceRx += txDelta
-        }
-        if s.txTotal != lastTx {
-            lastDemandAt = now
-        }
-        lastTx = s.txTotal
-        if s.state == "connecting" {
-            if connectingSince == nil { connectingSince = now }
-        } else {
-            connectingSince = nil
-        }
-        lastState = s.state
+    private func clearDemand() {
+        unansweredAt = nil
+        unansweredBytes = 0
+        demandAt = nil
     }
 
-    private func setPhase(_ next: Phase, _ detail: String) {
+    private func updatePause() {
+        let paused = !online || sleeping || userPause != nil
+        if paused && pausedAt == nil { pausedAt = monotonicNow() }
+        else if !paused, let since = pausedAt {
+            pausedDuration += max(0, monotonicNow() - since)
+            pausedAt = nil
+        }
+        publishPhase()
+    }
+
+    private func setProgress(_ next: Phase, _ detail: String) {
+        progressPhase = next
+        progressDetail = detail
+        publishPhase()
+    }
+
+    private var lastDetail = ""
+    private func publishPhase() {
+        let next: Phase
+        let detail: String
+        if progressPhase == .failed {
+            next = .failed
+            detail = progressDetail
+        } else if let userPause {
+            next = userPause
+            detail = userPause == .authentication ? "VK sign-in required" : "manual verification pending"
+        } else if !online {
+            next = .offline
+            detail = "physical network unavailable"
+        } else {
+            next = progressPhase
+            detail = progressDetail
+        }
         guard next != phase || detail != lastDetail else { return }
         phase = next
         lastDetail = detail

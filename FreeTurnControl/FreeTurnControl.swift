@@ -41,7 +41,11 @@ struct ToggleVPNIntent: SetValueIntent {
             keepAlive.interfaceTypeMatch = .any
             m.onDemandRules = [keepAlive]
             try await m.saveToPreferences()
-            try m.connection.startVPNTunnel()
+            try await m.loadFromPreferences()
+            guard let session = m.connection as? NETunnelProviderSession else {
+                throw FreeTurnVPNError(localizedStringResource: "FreeTurn VPN session unavailable")
+            }
+            try session.startTunnel(options: ["freeTurnUserInitiated": NSNumber(value: true)])
         } else {
             // On-demand first: otherwise the system starts the tunnel again right away.
             m.isOnDemandEnabled = false

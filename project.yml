@@ -21,7 +21,7 @@ targets:
         buildPhase: none
     dependencies:
       - framework: Lib/Mobile.xcframework
-        embed: true
+        embed: false
       - target: FreeTurnTunnel
         embed: true
       - target: FreeTurnControl

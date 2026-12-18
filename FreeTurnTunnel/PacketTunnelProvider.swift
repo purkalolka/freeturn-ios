@@ -1,5 +1,6 @@
 import NetworkExtension
 import Darwin
+import CryptoKit
 import Mobile
 import UserNotifications
 import Network
@@ -14,7 +15,13 @@ import WidgetKit
 /// session (see `RecoveryController`).
 class PacketTunnelProvider: NEPacketTunnelProvider {
 
+    // The provider callbacks arrive on different queues. Keep start, restart, route
+    // callbacks and stop in order on one queue; never let a late callback revive a stop.
     private var started = false
+    private var sessionGeneration: UInt64 = 0
+    private var applyingSettings = false
+    private var pendingStart: ((Error?) -> Void)?
+    private var deferredStart: (options: [String: NSObject]?, completion: (Error?) -> Void)?
     /// Raw provider tun descriptor. The core gets a `dup()` of it, so stopping the
     /// session does not invalidate the descriptor a restart needs.
     private var rawTunFD: Int32?
@@ -25,20 +32,53 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private let control = ControlServer()
     private let recovery = RecoveryController()
     private let workQueue = DispatchQueue(label: "freeturn.work")
-    /// `MobileStop()` can block for seconds; keep it off the health/timer queue.
-    private let recoveryQueue = DispatchQueue(label: "freeturn.recovery")
     private var healthTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
     private var observingDefaultPath = false
-    private var lastPathKey: String?
-    private var latestMonitorPath: Network.NWPath?
+    private enum PhysicalPath: Equatable {
+        case available(String)
+        case unavailable
+        case unknown
+    }
+    private var stablePath: PhysicalPath?
+    private var latestPath: PhysicalPath = .unknown
     private var pendingPathCheck: DispatchWorkItem?
-    private var pathWarmupUntil = Date.distantPast
+    private var pathCheckGeneration: UInt64 = 0
+    private var pathWarmupUntil: DispatchTime = .now()
     private var lastHealthTick: Date?
     private var lastSleepAt: Date?
     private var eventSink: TunnelEventSink?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        workQueue.async {
+            self.startTunnelOnQueue(options: options, completionHandler: completionHandler)
+        }
+    }
+
+    private func startTunnelOnQueue(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        let userInitiated = (options?["freeTurnUserInitiated"] as? NSNumber)?.boolValue == true
+        if applyingSettings {
+            if !userInitiated {
+                // Starting on demand and a manual start can both arrive during
+                // route setup. The passive request must not replace the explicit
+                // options (including a fresh account session) of the real start.
+                if let current = pendingStart {
+                    pendingStart = { error in current(error); completionHandler(error) }
+                    return
+                }
+                if let next = deferredStart {
+                    deferredStart = (next.options, { error in next.completion(error); completionHandler(error) })
+                    return
+                }
+            }
+            if pendingStart != nil {
+                finishPendingStart(Self.cancelledStart)
+                teardownRuntime()
+            }
+            deferredStart?.completion(Self.cancelledStart)
+            deferredStart = (options, completionHandler)
+            return
+        }
         let conf = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
         let appGroups = (conf["appGroups"] as? [String] ?? []).sorted()
         // Our own profile may list no groups (signer quirk); then use a group from the app's profile
@@ -60,43 +100,65 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 userInfo: [NSLocalizedDescriptionKey: "missing provider configuration"]))
             return
         }
-        let sameConfig = started && configJSON == self.configJSON
-        if started && !sameConfig {
+        // On-demand is for process death, not for endlessly retrying a terminal
+        // provider/config error. Consume a failure marker only on a user start.
+        if let marker = Self.terminalMarkerURL {
+            if userInitiated {
+                try? FileManager.default.removeItem(at: marker)
+            } else if (try? String(contentsOf: marker, encoding: .utf8)) == Self.configFingerprint(configJSON) {
+                completionHandler(Self.terminalError)
+                return
+            }
+        }
+        if started && configJSON == self.configJSON {
+            if userInitiated && VKSessionInput.hasInput(options) {
+                do { try VKSessionStore.prepare(startOptions: options) }
+                catch { completionHandler(error); return }
+            }
+            SharedLog.write("[EXT] startTunnel re-entered, reusing the running session")
+            completionHandler(nil)
+            return
+        }
+        if started {
             SharedLog.write("[EXT] startTunnel re-entered with a new config, restarting session")
             teardownRuntime()
         }
-        // The loopback control channel is the primary app<->extension transport: unlike App
-        // Groups and sendProviderMessage it survives a third-party signer that gives the
-        // extension a different (or no) embedded provisioning profile.
+        do {
+            // Transient NetworkExtension options can carry a freshly authorised session.
+            // Set the sandbox state directory even when iOS starts the provider itself.
+            try VKSessionStore.prepare(startOptions: options)
+        } catch {
+            completionHandler(error)
+            return
+        }
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
+        self.configJSON = configJSON
+
+        // The loopback control channel stays available to differently signed extensions.
         let controlServer = control
         SharedLog.onWrite = { [weak controlServer] line, offset in
             controlServer?.appendLog(line, offset: offset)
         }
         SharedLog.onClear = { [weak controlServer] in controlServer?.broadcastClear() }
-        control.onReconnect = { [weak self] in self?.requestRecovery(reason: "app request") }
-        control.onWake = { [weak self] in
-            self?.workQueue.async { self?.handleWake() }
-        }
-        control.start(token: conf["controlToken"] as? String
-            ?? conf["beaconToken"] as? String
-            ?? "")
+        control.start(token: conf["controlToken"] as? String ?? conf["beaconToken"] as? String ?? "",
+                      onReconnect: { [weak self] in self?.requestRecovery(reason: "app request", generation: generation) },
+                      onWake: { [weak self] in
+                          self?.workQueue.async { [weak self] in
+                              guard let self, self.sessionGeneration == generation else { return }
+                              self.handleWake()
+                          }
+                      })
         SharedLog.captchaURL = nil
         MobileTuneForExtension()
-        if !sameConfig { SharedLog.write("[EXT] ----- new VPN session -----") }
+        SharedLog.write("[EXT] ----- new VPN session -----")
         SharedLog.write("[EXT] startTunnel called, build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"), group \(SharedLog.groupID)")
-        self.configJSON = configJSON
-        if sameConfig {
-            SharedLog.write("[EXT] startTunnel re-entered, reusing the running session")
-            startHealthTimer()
-            startPathWatch()
-            completionHandler(nil)
-            return
-        }
         SharedLog.write("[EXT] config loaded, mtu=\(mtu)")
 
         var paramsErr: NSError?
         guard let params = MobileParseTunnelConfig(wgText, mtu, &paramsErr) else {
             SharedLog.write("[EXT] ERROR parse tunnel config: \(paramsErr?.localizedDescription ?? "?")")
+            teardownRuntime()
             completionHandler(paramsErr ?? NSError(domain: "FreeTurn", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "failed to parse tunnel config"]))
             return
@@ -115,6 +177,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             v4Masks.append(cidrToMask(prefix))
         }
         if v4Addrs.isEmpty {
+            teardownRuntime()
             completionHandler(NSError(domain: "FreeTurn", code: 3,
                 userInfo: [NSLocalizedDescriptionKey: "no tunnel addresses"]))
             return
@@ -144,66 +207,121 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         dns.matchDomains = [""]
         settings.dnsSettings = dns
 
+        pendingStart = completionHandler
+        applyingSettings = true
         SharedLog.write("[EXT] applying tunnel network settings...")
-        setTunnelNetworkSettings(settings) { [weak self] error in
-            if let error = error {
-                SharedLog.write("[EXT] ERROR setTunnelNetworkSettings: \(error.localizedDescription)")
-                completionHandler(error)
-                return
+        setTunnelNetworkSettings(settings) { error in
+            self.workQueue.async {
+                self.applyingSettings = false
+                if self.sessionGeneration == generation && self.pendingStart != nil {
+                    self.startConfiguredTunnel(configJSON: configJSON, error: error)
+                }
+                // A more recent start waited for the OS to finish applying the old
+                // network settings. The old callback cannot overwrite its routes.
+                if let next = self.deferredStart {
+                    self.deferredStart = nil
+                    self.startTunnelOnQueue(options: next.options, completionHandler: next.completion)
+                }
             }
-            SharedLog.write("[EXT] network settings applied")
-            guard let self = self else { return }
-
-            guard let raw = self.getTunnelFileDescriptor() else {
-                SharedLog.write("[EXT] ERROR could not find tun fd")
-                completionHandler(NSError(domain: "FreeTurn", code: 4,
-                    userInfo: [NSLocalizedDescriptionKey: "could not find tun file descriptor"]))
-                return
-            }
-            self.rawTunFD = raw
-            SharedLog.write("[EXT] found tun fd=\(raw)")
-            guard let goFD = self.duplicateTunFD() else {
-                completionHandler(NSError(domain: "FreeTurn", code: 5,
-                    userInfo: [NSLocalizedDescriptionKey: "could not duplicate tun file descriptor"]))
-                return
-            }
-
-            let sink = TunnelEventSink()
-            MobileSetEventSink(sink)
-            self.eventSink = sink
-
-            SharedLog.write("[EXT] calling MobileStartTunnel...")
-            var startErr: NSError?
-            MobileStartTunnel(configJSON, Int(goFD), &startErr)
-            if let startErr = startErr {
-                SharedLog.write("[EXT] ERROR MobileStartTunnel: \(startErr.localizedDescription)")
-                completionHandler(startErr)
-                return
-            }
-            SharedLog.write("[EXT] MobileStartTunnel returned OK")
-
-            self.started = true
-            self.startRecovery()
-            if #available(iOS 18.0, *) { ControlCenter.shared.reloadControls(ofKind: "FreeTurnToggle") }
-            self.startHealthTimer()
-            self.startPathWatch()
-            completionHandler(nil)
         }
     }
 
-    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        SharedLog.write("[EXT] stopTunnel reason=\(reason.rawValue)")
+    private func startConfiguredTunnel(configJSON: String, error: Error?) {
+        if let error {
+            SharedLog.write("[EXT] ERROR setTunnelNetworkSettings: \(error.localizedDescription)")
+            failStart(error)
+            return
+        }
+        SharedLog.write("[EXT] network settings applied")
+
+        guard let raw = getTunnelFileDescriptor() else {
+            SharedLog.write("[EXT] ERROR could not find tun fd")
+            failStart(NSError(domain: "FreeTurn", code: 4,
+                              userInfo: [NSLocalizedDescriptionKey: "could not find tun file descriptor"]))
+            return
+        }
+        rawTunFD = raw
+        SharedLog.write("[EXT] found tun fd=\(raw)")
+        guard let goFD = duplicateTunFD() else {
+            failStart(NSError(domain: "FreeTurn", code: 5,
+                              userInfo: [NSLocalizedDescriptionKey: "could not duplicate tun file descriptor"]))
+            return
+        }
+
+        let sink = TunnelEventSink()
+        MobileSetEventSink(sink)
+        eventSink = sink
+
+        SharedLog.write("[EXT] calling MobileStartTunnel...")
+        var startErr: NSError?
+        MobileStartTunnel(configJSON, Int(goFD), &startErr)
+        if let startErr {
+            SharedLog.write("[EXT] ERROR MobileStartTunnel: \(startErr.localizedDescription)")
+            failStart(startErr)
+            return
+        }
+        SharedLog.write("[EXT] MobileStartTunnel returned OK")
+
+        started = true
+        startRecovery()
+        if #available(iOS 18.0, *) { ControlCenter.shared.reloadControls(ofKind: "FreeTurnToggle") }
+        startHealthTimer()
+        startPathWatch()
+        finishPendingStart(nil)
+    }
+
+    private static var terminalMarkerURL: URL? {
+        let directory = try? FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true)
+        return directory?.appendingPathComponent("freeturn-terminal-config", isDirectory: false)
+    }
+
+    private static func configFingerprint(_ json: String) -> String {
+        // Write only a hash to the extension's private container, never the config.
+        SHA256.hash(data: Data(json.utf8)).description
+    }
+
+    private static var terminalError: NSError {
+        NSError(domain: "FreeTurn", code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Tunnel recovery stopped. Open FreeTurn and connect again."])
+    }
+
+    private static var cancelledStart: NSError {
+        NSError(domain: "FreeTurn", code: 8,
+                userInfo: [NSLocalizedDescriptionKey: "Tunnel start superseded or cancelled"])
+    }
+
+    private func finishPendingStart(_ error: Error?) {
+        let completion = pendingStart
+        pendingStart = nil
+        completion?(error)
+    }
+
+    private func failStart(_ error: Error) {
         teardownRuntime()
-        SharedLog.flush()
-        completionHandler()
+        finishPendingStart(error)
+    }
+
+    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        workQueue.async {
+            SharedLog.write("[EXT] stopTunnel reason=\(reason.rawValue)")
+            self.finishPendingStart(Self.cancelledStart)
+            self.deferredStart?.completion(Self.cancelledStart)
+            self.deferredStart = nil
+            self.teardownRuntime()
+            SharedLog.flush()
+            completionHandler()
+        }
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
         workQueue.async { [weak self] in
-            self?.lastSleepAt = Date()
-            self?.recovery.noteSleep()
+            if let self, self.started {
+                self.lastSleepAt = Date()
+                self.recovery.noteSleep()
+            }
+            completionHandler()
         }
-        completionHandler()
     }
 
     override func wake() {
@@ -219,7 +337,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         recovery.noteWake()
         // Android only kicks the core after a deep sleep. A short screen lock
         // should not provoke a 30-second TURN liveness probe while traffic is idle.
-        if now.timeIntervalSince(lastActive) >= 60 {
+        if now.timeIntervalSince(lastActive) >= 60, recovery.canProbeOnWake,
+           !isWaitingForUser {
             SharedLog.write("[EXT] wake after \(Int(now.timeIntervalSince(lastActive)))s - probing TURN")
             MobileWake()
         }
@@ -228,61 +347,60 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Recovery
 
     private func startRecovery() {
-        recovery.streamRecovery = { _ in
-            // Recycles only the streams that stopped receiving; the session, the tunnel and
-            // the other allocations keep running.
-            return MobileEnsureStreams()
-        }
         recovery.reconnect = { _ in
-            // Rebuilds every TURN allocation; the tunnel, fd and WireGuard keys stay.
+            // Core 5.1 retries individual streams itself. Here we rebind the whole
+            // path only if that did not restore a viable tunnel.
             MobileReconnect()
         }
         recovery.hardRecovery = { [weak self] reason in self?.restartSession(reason: reason) }
         recovery.giveUp = { [weak self] reason in self?.cancelAfterFailure(reason: reason) }
         recovery.phaseChanged = { [weak self] phase, detail in
             SharedLog.write("[RECOVERY] \(phase.rawValue): \(detail)")
-            // Keep the tunnel in "reconnecting" state instead of reporting it healthy.
-            self?.reasserting = (phase == .recovering || phase == .backingOff)
+            // Report problems on the physical path without creating a second VPN session.
+            self?.reasserting = (phase == .recovering || phase == .backingOff || phase == .offline)
         }
         cachedHandshakeAge = -1
         recovery.start()
     }
 
-    private func requestRecovery(reason: String) {
+    private var isWaitingForUser: Bool {
+        MobileGetState()?.state == "auth_required" || !SharedLog.snapshotCaptcha().isEmpty
+    }
+
+    private func requestRecovery(reason: String, generation: UInt64) {
         workQueue.async { [weak self] in
-            guard let self = self, self.started else { return }
+            guard let self, self.started, self.sessionGeneration == generation, !self.isWaitingForUser else { return }
             self.recovery.requestSoftRecovery(reason)
         }
     }
 
-    /// A soft reconnect is not enough when the Go session itself ended: stop it and start
-    /// it again on a fresh duplicate of the provider descriptor.
+    /// The Go core serializes the stop/start as well and consumes the duplicated fd.
+    /// No async restart lives beyond this command or a later explicit stop.
     private func restartSession(reason: String) {
+        guard started, let fd = duplicateTunFD() else { return }
         SharedLog.write("[RECOVERY] hard restart: \(reason)")
-        recoveryQueue.async { [weak self] in
-            guard let self = self, self.started else { return }
-            MobileStop()
-            guard let fd = self.duplicateTunFD() else { return }
-            var err: NSError?
-            MobileStartTunnel(self.configJSON, Int(fd), &err)
-            if let err = err {
-                SharedLog.write("[RECOVERY] hard restart failed: \(err.localizedDescription)")
-            } else {
-                SharedLog.write("[RECOVERY] hard restart ok")
-            }
+        cachedHandshakeAge = -1
+        var err: NSError?
+        MobileRestart(configJSON, Int(fd), &err)
+        if let err {
+            SharedLog.write("[RECOVERY] hard restart failed: \(err.localizedDescription)")
+        } else {
+            SharedLog.write("[RECOVERY] hard restart ok")
         }
     }
 
     private func cancelAfterFailure(reason: String) {
+        guard started else { return }
         SharedLog.write("[RECOVERY] cancelling tunnel: \(reason)")
-        recoveryQueue.async { [weak self] in
-            guard let self = self else { return }
-            MobileStop()
-            // Documented way for a provider to stop an unrecoverable tunnel; on-demand
-            // then starts a fresh process with a fresh Go runtime.
-            self.cancelTunnelWithError(NSError(domain: "FreeTurn", code: 7,
-                userInfo: [NSLocalizedDescriptionKey: "tunnel recovery failed"]))
+        if let marker = Self.terminalMarkerURL {
+            do {
+                try Self.configFingerprint(configJSON).write(to: marker, atomically: true, encoding: .utf8)
+            } catch {
+                SharedLog.write("[RECOVERY] terminal marker could not be saved")
+            }
         }
+        teardownRuntime()
+        cancelTunnelWithError(Self.terminalError)
     }
 
     private func duplicateTunFD() -> Int32? {
@@ -309,6 +427,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             snapshot.rxRate = st.rxRate
             snapshot.txRate = st.txRate
         }
+        // A manual captcha is delivered separately in the core ABI. Treat an active
+        // prompt as a pause, even when the last stream snapshot still says "connecting".
+        if (snapshot.state == "connecting" || snapshot.state == "connected")
+            && !SharedLog.snapshotCaptcha().isEmpty {
+            snapshot.state = "captcha"
+        }
         // Refreshed every fifth tick: MobileTunnelStats does a device-wide IPC read.
         snapshot.handshakeAge = cachedHandshakeAge
         return snapshot
@@ -325,10 +449,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startHealthTimer() {
         healthTimer?.cancel()
         // GCD timer: this callback runs on a queue with no active run loop, so Timer would never fire.
+        let generation = sessionGeneration
         let t = DispatchSource.makeTimerSource(queue: workQueue)
         t.schedule(deadline: .now() + 1, repeating: 2)
         t.setEventHandler { [weak self] in
-            guard let self = self, self.started else { return }
+            guard let self, self.started, self.sessionGeneration == generation else { return }
             self.lastHealthTick = Date()
             self.recovery.tick(self.currentHealth())
             self.memTicks += 1
@@ -345,30 +470,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Network path
 
-    /// Use the physical transport actually selected by the provider's path. The old
-    /// availableInterfaces key changed when an unused cellular interface or utun appeared,
-    /// tearing down every healthy TURN allocation.
+    /// Watch the selected physical path, not the set of possible interfaces. A
+    /// background cellular interface appearing beside Wi-Fi must not restart TURN.
     private func startPathWatch() {
         pathMonitor?.cancel()
-        pendingPathCheck?.cancel()
-        pendingPathCheck = nil
-        lastPathKey = nil
-        latestMonitorPath = nil
-        pathWarmupUntil = Date().addingTimeInterval(3)
+        cancelPathCheck()
+        stablePath = nil
+        latestPath = .unknown
+        pathWarmupUntil = .now() + 3
         if !observingDefaultPath {
-            // `defaultPath` is KVO-compliant and reports the physical path of the
-            // provider's own sockets; the tunnel's utun is not part of it.
             addObserver(self, forKeyPath: "defaultPath",
                         options: [.initial, .new], context: Self.defaultPathContext)
             observingDefaultPath = true
         }
+        let generation = sessionGeneration
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self = self else { return }
-            self.workQueue.async {
-                self.latestMonitorPath = path
-                self.observePhysicalPath()
-            }
+            guard let self, self.started, self.sessionGeneration == generation else { return }
+            self.latestPath = Self.physicalPath(path)
+            self.observePhysicalPath()
         }
         monitor.start(queue: workQueue)
         pathMonitor = monitor
@@ -379,53 +499,81 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     override func observeValue(forKeyPath keyPath: String?, of object: Any?,
                                change: [NSKeyValueChangeKey: Any]?,
                                context: UnsafeMutableRawPointer?) {
-        guard context == Self.defaultPathContext else { return }
-        // NEProvider.defaultPath uses the legacy NetworkExtension.NWPath class. Its
-        // changes prompt us to re-sample the Network framework monitor path.
+        guard context == Self.defaultPathContext else {
+            super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
+            return
+        }
+        // defaultPath's legacy KVO change is only a signal to resample Network's
+        // NWPathMonitor. It is not authoritative physical interface information.
         workQueue.async { [weak self] in self?.observePhysicalPath() }
     }
 
-    private static func pathKey(_ path: Network.NWPath) -> String {
-        guard path.status == .satisfied else { return "none" }
-        if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
-        if path.usesInterfaceType(.wifi) { return "wifi" }
-        if path.usesInterfaceType(.cellular) { return "cellular" }
-        return "other"
+    private static func physicalPath(_ path: Network.NWPath) -> PhysicalPath {
+        guard path.status == .satisfied else { return .unavailable }
+        let kinds: [(Network.NWInterface.InterfaceType, String)] = [
+            (.wiredEthernet, "ethernet"), (.wifi, "wifi"), (.cellular, "cellular")
+        ]
+        for (type, name) in kinds where path.usesInterfaceType(type) {
+            // The public API has no Android-like network identity or carrier DNS
+            // list. A true outage and the watchdog cover same-interface changes.
+            let iface = path.availableInterfaces.first { $0.type == type }?.name ?? ""
+            return .available(iface.isEmpty ? name : "\(name)|\(iface)")
+        }
+        return .unknown
     }
 
     private func observePhysicalPath() {
-        guard started else { return }
-        guard let path = latestMonitorPath else { return }
-        let key = Self.pathKey(path)
-        guard key != "none", key != "other" else { return }
-        if lastPathKey == nil || Date() < pathWarmupUntil {
-            pendingPathCheck?.cancel()
-            pendingPathCheck = nil
-            lastPathKey = key
-            SharedLog.write("[EXT] physical network baseline: \(key)")
+        guard started, latestPath != .unknown else { return }
+        if stablePath == nil {
+            if case .available(let key) = latestPath {
+                SharedLog.write("[EXT] physical network baseline: \(key)")
+                stablePath = latestPath
+                return
+            }
+            // An initial unavailable observation can be a transient route setup
+            // artifact. Settle it like a later offline transition.
+        }
+        if stablePath == latestPath {
+            cancelPathCheck()
             return
         }
-        guard lastPathKey != key else {
-            pendingPathCheck?.cancel()
-            pendingPathCheck = nil
-            return
-        }
-        // Re-sample after the handover settles. Extra path notifications for the same
-        // candidate do not extend the wait indefinitely.
-        if pendingPathCheck != nil { return }
+        guard pendingPathCheck == nil else { return }
+        let generation = sessionGeneration
+        pathCheckGeneration &+= 1
+        let checkGeneration = pathCheckGeneration
         let check = DispatchWorkItem { [weak self] in
-            guard let self = self, self.started else { return }
+            guard let self, self.started, self.sessionGeneration == generation,
+                  self.pathCheckGeneration == checkGeneration else { return }
             self.pendingPathCheck = nil
-            guard let settledPath = self.latestMonitorPath else { return }
-            let settled = Self.pathKey(settledPath)
-            guard settled != "none", settled != "other",
-                  let previous = self.lastPathKey, previous != settled else { return }
-            self.lastPathKey = settled
-            SharedLog.write("[EXT] physical network \(previous) -> \(settled)")
-            self.recovery.notePathChange(settled)
+            let previous = self.stablePath
+            let settled = self.latestPath
+            guard settled != .unknown, settled != previous else { return }
+            self.stablePath = settled
+            switch settled {
+            case .unavailable:
+                SharedLog.write("[EXT] physical network unavailable")
+                self.recovery.noteConnectivity(false)
+            case .available(let key):
+                SharedLog.write("[EXT] physical network available: \(key)")
+                if previous == .unavailable {
+                    self.recovery.noteConnectivity(true)
+                } else if previous != nil {
+                    self.recovery.notePathChange(key)
+                }
+            case .unknown:
+                break
+            }
         }
         pendingPathCheck = check
-        workQueue.asyncAfter(deadline: .now() + 2, execute: check)
+        // Resample once even if no notification follows warmup. Extra events for a
+        // candidate don't push the check back indefinitely.
+        workQueue.asyncAfter(deadline: max(.now(), pathWarmupUntil) + 2, execute: check)
+    }
+
+    private func cancelPathCheck() {
+        pathCheckGeneration &+= 1
+        pendingPathCheck?.cancel()
+        pendingPathCheck = nil
     }
 
     // MARK: - App messages
@@ -435,6 +583,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         info["build"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         info["group"] = SharedLog.groupID
         if let st = MobileGetState() {
+            info["state"] = st.state
             info["streams"] = String(st.streams)
             info["total"] = String(st.total)
         }
@@ -449,28 +598,36 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Teardown
 
     private func teardownRuntime() {
+        sessionGeneration &+= 1
         healthTimer?.cancel()
         healthTimer = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-        pendingPathCheck?.cancel()
-        pendingPathCheck = nil
+        cancelPathCheck()
         if observingDefaultPath {
             removeObserver(self, forKeyPath: "defaultPath", context: Self.defaultPathContext)
             observingDefaultPath = false
         }
-        lastPathKey = nil
-        latestMonitorPath = nil
+        stablePath = nil
+        latestPath = .unknown
         lastHealthTick = nil
         lastSleepAt = nil
+        cachedHandshakeAge = -1
+        memTicks = 0
         recovery.stop()
+        reasserting = false
         control.stop()
+        if started {
+            started = false
+            MobileStop()
+        }
+        MobileSetEventSink(nil)
+        eventSink = nil
+        rawTunFD = nil
+        configJSON = ""
+        SharedLog.captchaURL = nil
         SharedLog.onWrite = nil
         SharedLog.onClear = nil
-        if started {
-            MobileStop()
-            started = false
-        }
     }
 
     /// Extracts the raw file descriptor backing this extension's utun interface.
@@ -516,17 +673,46 @@ private func cidrToMask(_ prefix: Int) -> String {
     return "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
 }
 
-/// Minimal EventSink — logs go through Mobile's own ring buffer (DumpLogs), this just
-/// needs to exist so the Go side has somewhere to push OnState/OnCaptcha without a nil
-/// pointer. The extension has no UI of its own to render state changes into.
+/// EventSink for the pinned mobile core. Credential callbacks never enter diagnostics.
 private final class TunnelEventSink: NSObject, MobileEventSinkProtocol {
+    private let notificationLock = NSLock()
+    private var authNotified = false
+    private var lastNotified: String?
+
     func onState(_ state: String?, streams: Int, total: Int, errMsg: String?) {
+        if state == "connected" {
+            notificationLock.lock()
+            authNotified = false
+            notificationLock.unlock()
+        }
         SharedLog.write("[STATE] \(state ?? "?") streams=\(streams)/\(total) err=\(errMsg ?? "")")
     }
     func onLog(_ level: String?, msg: String?, unixMillis: Int64) {
         SharedLog.write("[\((level ?? "log").uppercased())] \(msg ?? "")")
     }
-    func onCaptcha(_ url: String?) {
+    func onVKAuthRequired() {
+        notificationLock.lock()
+        let shouldNotify = !authNotified
+        authNotified = true
+        notificationLock.unlock()
+        guard shouldNotify else { return }
+        SharedLog.write("[VK Auth] account sign-in required")
+        let content = UNMutableNotificationContent()
+        content.title = "VK sign-in required"
+        content.body = "Open FreeTurn to sign in and reconnect."
+        content.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "vk-auth-required", content: content, trigger: nil))
+    }
+
+    func onVKCookiesUpdated(_ cookies: String?) {
+        // The core persists rotated sessions in the private state directory.
+        // Never mirror a Cookie header into the log, notification, or app IPC.
+    }
+
+    func onCaptcha(_ url: String?, manual: Bool) {
+        notificationLock.lock()
+        defer { notificationLock.unlock() }
         // The URL carries a one-time captcha handle: keep it out of the log, the app gets
         // it over the control channel and the system notification.
         SharedLog.write("[CAPTCHA] " + (url == nil || url?.isEmpty == true ? "cleared" : "required"))
@@ -545,5 +731,4 @@ private final class TunnelEventSink: NSObject, MobileEventSinkProtocol {
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: "captcha", content: content, trigger: nil))
     }
-    private var lastNotified: String?
 }
