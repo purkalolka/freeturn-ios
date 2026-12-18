@@ -26,6 +26,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     /// session does not invalidate the descriptor a restart needs.
     private var rawTunFD: Int32?
     private var configJSON = ""
+    private var configIdentity = ""
+    private var rawWireGuard: (text: String, mtu: Int)?
     private var memTicks = 0
     private var cachedHandshakeAge: Int64 = -1
 
@@ -92,7 +94,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // The system can call startTunnel again for a tunnel it considers alive. Reuse the
         // running Go session for the same config; otherwise the old timers leak and
         // MobileStartTunnel fails with "already running".
-        guard let configJSON = conf["configJSON"] as? String,
+        let configJSON = conf["configJSON"] as? String
+        let isRawWireGuard = conf["rawWireGuard"] as? Bool == true
+        guard isRawWireGuard != (configJSON != nil),
               let wgText = conf["wgText"] as? String,
               let mtu = conf["mtu"] as? Int else {
             SharedLog.write("[EXT] ERROR missing provider configuration")
@@ -100,18 +104,19 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 userInfo: [NSLocalizedDescriptionKey: "missing provider configuration"]))
             return
         }
+        let identity = configJSON ?? "raw-wg:\(mtu):\(wgText)"
         // On-demand is for process death, not for endlessly retrying a terminal
         // provider/config error. Consume a failure marker only on a user start.
         if let marker = Self.terminalMarkerURL {
             if userInitiated {
                 try? FileManager.default.removeItem(at: marker)
-            } else if (try? String(contentsOf: marker, encoding: .utf8)) == Self.configFingerprint(configJSON) {
+            } else if (try? String(contentsOf: marker, encoding: .utf8)) == Self.configFingerprint(identity) {
                 completionHandler(Self.terminalError)
                 return
             }
         }
-        if started && configJSON == self.configJSON {
-            if userInitiated && VKSessionInput.hasInput(options) {
+        if started && identity == configIdentity {
+            if !isRawWireGuard && userInitiated && VKSessionInput.hasInput(options) {
                 do { try VKSessionStore.prepare(startOptions: options) }
                 catch { completionHandler(error); return }
             }
@@ -126,14 +131,16 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         do {
             // Transient NetworkExtension options can carry a freshly authorised session.
             // Set the sandbox state directory even when iOS starts the provider itself.
-            try VKSessionStore.prepare(startOptions: options)
+            if !isRawWireGuard { try VKSessionStore.prepare(startOptions: options) }
         } catch {
             completionHandler(error)
             return
         }
         sessionGeneration &+= 1
         let generation = sessionGeneration
-        self.configJSON = configJSON
+        self.configJSON = configJSON ?? ""
+        configIdentity = identity
+        rawWireGuard = isRawWireGuard ? (wgText, mtu) : nil
 
         // The loopback control channel stays available to differently signed extensions.
         let controlServer = control
@@ -157,9 +164,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         var paramsErr: NSError?
         guard let params = MobileParseTunnelConfig(wgText, mtu, &paramsErr) else {
-            SharedLog.write("[EXT] ERROR parse tunnel config: \(paramsErr?.localizedDescription ?? "?")")
+            SharedLog.write("[EXT] ERROR unable to parse tunnel config")
             teardownRuntime()
-            completionHandler(paramsErr ?? NSError(domain: "FreeTurn", code: 2,
+            completionHandler(NSError(domain: "FreeTurn", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "failed to parse tunnel config"]))
             return
         }
@@ -172,7 +179,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         var v4Masks: [String] = []
         for a in addrList {
             let parts = a.split(separator: "/")
-            guard parts.count == 2, let prefix = Int(parts[1]) else { continue }
+            guard parts.count == 2, !parts[0].contains(":"), let prefix = Int(parts[1]), (0...32).contains(prefix) else { continue }
             v4Addrs.append(String(parts[0]))
             v4Masks.append(cidrToMask(prefix))
         }
@@ -188,12 +195,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         var routes: [NEIPv4Route] = []
         for a in allowedList {
             let parts = a.split(separator: "/")
-            guard parts.count == 2, let prefix = Int(parts[1]) else { continue }
+            guard parts.count == 2, !parts[0].contains(":"), let prefix = Int(parts[1]), (0...32).contains(prefix) else { continue }
             routes.append(NEIPv4Route(destinationAddress: String(parts[0]), subnetMask: cidrToMask(prefix)))
+        }
+        if isRawWireGuard && routes.isEmpty {
+            teardownRuntime()
+            completionHandler(NSError(domain: "FreeTurn", code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "WireGuard profile has no IPv4 routes"]))
+            return
         }
         ipv4.includedRoutes = routes.isEmpty ? [NEIPv4Route.default()] : routes
         settings.ipv4Settings = ipv4
-        settings.mtu = NSNumber(value: params.mtu > 0 ? params.mtu : mtu)
+        settings.mtu = NSNumber(value: params.mtu > 0 ? params.mtu : (mtu > 0 ? mtu : 1280))
 
         // IPv6 is intentionally left off the tunnel (same as the Android client): the Go core
         // only speaks IPv4, so routing IPv6 into it black-holes traffic and makes apps wait
@@ -214,7 +227,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             self.workQueue.async {
                 self.applyingSettings = false
                 if self.sessionGeneration == generation && self.pendingStart != nil {
-                    self.startConfiguredTunnel(configJSON: configJSON, error: error)
+                    self.startConfiguredTunnel(error: error)
                 }
                 // A more recent start waited for the OS to finish applying the old
                 // network settings. The old callback cannot overwrite its routes.
@@ -226,7 +239,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func startConfiguredTunnel(configJSON: String, error: Error?) {
+    private func startConfiguredTunnel(error: Error?) {
         if let error {
             SharedLog.write("[EXT] ERROR setTunnelNetworkSettings: \(error.localizedDescription)")
             failStart(error)
@@ -252,15 +265,23 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         MobileSetEventSink(sink)
         eventSink = sink
 
-        SharedLog.write("[EXT] calling MobileStartTunnel...")
         var startErr: NSError?
-        MobileStartTunnel(configJSON, Int(goFD), &startErr)
-        if let startErr {
-            SharedLog.write("[EXT] ERROR MobileStartTunnel: \(startErr.localizedDescription)")
-            failStart(startErr)
+        let ok: Bool
+        if let direct = rawWireGuard {
+            ok = MobileStartDirectTunnel(direct.text, direct.mtu, Int(goFD), &startErr)
+        } else {
+            ok = MobileStartTunnel(configJSON, Int(goFD), &startErr)
+        }
+        guard ok else {
+            SharedLog.write("[EXT] ERROR unable to start tunnel core")
+            if rawWireGuard != nil || startErr == nil {
+                startErr = NSError(domain: "FreeTurn", code: 8,
+                    userInfo: [NSLocalizedDescriptionKey: "Unable to start the tunnel"])
+            }
+            failStart(startErr!)
             return
         }
-        SharedLog.write("[EXT] MobileStartTunnel returned OK")
+        SharedLog.write("[EXT] tunnel core started")
 
         started = true
         startRecovery()
@@ -381,12 +402,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         SharedLog.write("[RECOVERY] hard restart: \(reason)")
         cachedHandshakeAge = -1
         var err: NSError?
-        MobileRestart(configJSON, Int(fd), &err)
-        if let err {
-            SharedLog.write("[RECOVERY] hard restart failed: \(err.localizedDescription)")
+        let ok: Bool
+        if let direct = rawWireGuard {
+            // The core's JSON Restart entry point does not support raw WireGuard.
+            MobileStop()
+            ok = MobileStartDirectTunnel(direct.text, direct.mtu, Int(fd), &err)
         } else {
-            SharedLog.write("[RECOVERY] hard restart ok")
+            ok = MobileRestart(configJSON, Int(fd), &err)
         }
+        SharedLog.write(ok ? "[RECOVERY] hard restart ok" : "[RECOVERY] hard restart failed")
     }
 
     private func cancelAfterFailure(reason: String) {
@@ -394,7 +418,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         SharedLog.write("[RECOVERY] cancelling tunnel: \(reason)")
         if let marker = Self.terminalMarkerURL {
             do {
-                try Self.configFingerprint(configJSON).write(to: marker, atomically: true, encoding: .utf8)
+                try Self.configFingerprint(configIdentity).write(to: marker, atomically: true, encoding: .utf8)
             } catch {
                 SharedLog.write("[RECOVERY] terminal marker could not be saved")
             }
@@ -625,6 +649,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         eventSink = nil
         rawTunFD = nil
         configJSON = ""
+        configIdentity = ""
+        rawWireGuard = nil
         SharedLog.captchaURL = nil
         SharedLog.onWrite = nil
         SharedLog.onClear = nil

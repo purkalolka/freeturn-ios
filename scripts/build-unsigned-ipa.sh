@@ -36,6 +36,7 @@ xcrun lipo -verify_arch arm64 "$device_binary"
 cd "$work/app"
 bash Tests/run-recovery-tests.sh
 bash Tests/run-vk-session-tests.sh
+bash Tests/run-configuration-import-tests.sh
 xcodegen generate
 xcodebuild -project FreeTurn.xcodeproj -scheme FreeTurn -configuration Release \
     -destination 'generic/platform=iOS' -archivePath "$work/FreeTurn.xcarchive" \
@@ -54,6 +55,7 @@ check_bundle() {
     [[ $platform == iPhoneOS ]] || fail "Unexpected archive platform: $platform"
 }
 app=$work/FreeTurn.xcarchive/Products/Applications/FreeTurn.app
+[[ -n $(/usr/libexec/PlistBuddy -c 'Print :NSCameraUsageDescription' "$app/Info.plist") ]] || fail 'Missing camera privacy description.'
 check_bundle "$app" com.purkalolka.freeturn
 check_bundle "$app/PlugIns/FreeTurnTunnel.appex" com.purkalolka.freeturn.tunnel
 check_bundle "$app/PlugIns/FreeTurnControl.appex" com.purkalolka.freeturn.control

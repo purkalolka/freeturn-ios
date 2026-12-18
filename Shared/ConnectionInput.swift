@@ -26,6 +26,14 @@ struct ConnectionInput {
 
     var requiresVKAccount: Bool { provider == .vk }
 
+    static func isShareLink(_ text: String) -> Bool { metadata(text) != nil }
+
+    static func isCallInvite(_ text: String) -> Bool {
+        guard text.utf8.allSatisfy({ $0 > 0x20 && $0 != 0x7f }),
+              text.lowercased().hasPrefix("https://") else { return false }
+        return workspaceInvite(text) != nil || validVKCall(text)
+    }
+
     static func usesDirectShare(_ link: String) -> Bool { metadata(link)?.provider == .direct }
 
     init?(shareLink: String, callLink: String) {

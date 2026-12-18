@@ -109,3 +109,19 @@ Calls приложение может запросить ручной вход �
 звонка, если режим явно задан в share-ссылке.
 IPA **не подписан**: для установки и реальной проверки VPN на устройстве
 нужны подпись и provisioning profiles с нужными entitlements.
+
+### Import from a QR code (iOS)
+
+On the main screen, tap **Scan QR code**, allow camera access, and aim at the
+configuration. **Paste configuration** accepts the same text without the camera.
+The app shows an import confirmation and does not start the VPN automatically.
+
+- A `freeturn://` link imports the existing FreeTurn profile, including any
+  embedded WireGuard/AmneziaWG configuration. When no invite is embedded, add
+  the required VK Calls or VK WorkSpace invite separately.
+- A supported VK Calls or VK WorkSpace HTTPS invite fills the call field; it
+  does not replace the required FreeTurn share link.
+- A plain WireGuard/AmneziaWG QR (`[Interface]` and `[Peer]`) selects direct
+  WireGuard without TURN or VK. The pinned core requires numeric IP endpoints
+  with ports, and this iOS build routes IPv4 only. Import profiles only from
+  trusted sources. Plain profiles are stored in the app's Keychain for reuse.

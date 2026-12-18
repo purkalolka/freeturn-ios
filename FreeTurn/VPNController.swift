@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import Network
 import Combine
 import Mobile
 import WidgetKit
@@ -76,7 +77,49 @@ final class VPNController: ObservableObject {
             lastError = "The share link must contain a UDP WireGuard or AmneziaWG tunnel."
             return
         }
-        let mtu = tunnel["mtu"] as? Int ?? 1280
+        launch(configJSON: configJSON, wgText: wgText, mtu: tunnel["mtu"] as? Int ?? 1280,
+               options: input.requiresVKAccount ? (vkSession?.startOptions ?? [:]) : [:])
+    }
+
+    /// The pinned direct API accepts literal IP endpoints only. Check it before
+    /// saving a scanned profile; never show parser errors that can echo raw lines.
+    static func canImportWireGuard(_ text: String) -> Bool {
+        var error: NSError?
+        guard let params = MobileParseTunnelConfig(text, 0, &error),
+              params.addresses.split(separator: ",").contains(where: { !$0.contains(":") }),
+              params.allowedIPs.split(separator: ",").contains(where: { !$0.contains(":") })
+        else { return false }
+        let endpoints = text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let content = line.prefix(while: { $0 != "#" && $0 != ";" })
+            guard let equals = content.firstIndex(of: "="),
+                  content[..<equals].trimmingCharacters(in: .whitespaces).lowercased() == "endpoint"
+            else { return nil }
+            return content[content.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+        }
+        let peers = text.split(whereSeparator: \.isNewline).filter {
+            $0.prefix(while: { $0 != "#" && $0 != ";" }).trimmingCharacters(in: .whitespaces).lowercased() == "[peer]"
+        }
+        return !endpoints.isEmpty && endpoints.count == peers.count && endpoints.allSatisfy { endpoint in
+            guard let colon = endpoint.lastIndex(of: ":"),
+                  let port = UInt16(endpoint[endpoint.index(after: colon)...]), port > 0 else { return false }
+            let host = String(endpoint[..<colon])
+            if host.hasPrefix("[") && host.hasSuffix("]") {
+                return IPv6Address(String(host.dropFirst().dropLast())) != nil
+            }
+            return IPv4Address(host) != nil
+        }
+    }
+
+    func startWireGuard(_ text: String) {
+        guard ready, !active, !starting else { return }
+        guard Self.canImportWireGuard(text) else {
+            lastError = "Use a WireGuard profile with an IPv4 tunnel address and an IP:port endpoint for each peer."
+            return
+        }
+        launch(configJSON: nil, wgText: text, mtu: 0, options: [:])
+    }
+
+    private func launch(configJSON: String?, wgText: String, mtu: Int, options: [String: NSObject]) {
         lastError = nil
         coreState = "connecting"
         starting = true
@@ -86,9 +129,8 @@ final class VPNController: ObservableObject {
             let m = manager ?? NETunnelProviderManager()
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = extensionBundleId
-            proto.serverAddress = "FreeTurn"
-            proto.providerConfiguration = [
-                "configJSON": configJSON,
+            proto.serverAddress = configJSON == nil ? "WireGuard Direct" : "FreeTurn"
+            var providerConfig: [String: Any] = [
                 "wgText": wgText,
                 "mtu": mtu,
                 "appGroups": SharedLog.profileAppGroups().sorted(),
@@ -97,6 +139,9 @@ final class VPNController: ObservableObject {
                 "controlToken": ControlClient.shared.token,
                 "beaconToken": ControlClient.shared.token,
             ]
+            if let configJSON { providerConfig["configJSON"] = configJSON }
+            else { providerConfig["rawWireGuard"] = true }
+            proto.providerConfiguration = providerConfig
             m.protocolConfiguration = proto
             m.localizedDescription = "FreeTurn"
             m.isEnabled = true
@@ -114,7 +159,7 @@ final class VPNController: ObservableObject {
                 try await m.saveToPreferences()
                 try await m.loadFromPreferences()
                 self.manager = m
-                var options = input.requiresVKAccount ? (vkSession?.startOptions ?? [:]) : [:]
+                var options = options
                 options["freeTurnUserInitiated"] = NSNumber(value: true)
                 try m.connection.startVPNTunnel(options: options)
             } catch {

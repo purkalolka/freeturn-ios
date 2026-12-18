@@ -8,6 +8,17 @@ struct ContentView: View {
     @State private var showLog = false
     @State private var exportFile: LogExport?
     @State private var showVKSignIn = false
+    @State private var importSheet: ImportSource?
+    @State private var importText: String?
+    @State private var pendingImport: ConfigurationImport?
+    @State private var importError = ""
+    @State private var showImportError = false
+    @State private var confirmImport = false
+    @State private var wireGuard = ImportedWireGuardStore.read()
+    private enum ImportSource: String, Identifiable {
+        case camera, paste
+        var id: String { rawValue }
+    }
     @State private var preparingVKSignIn = false
     @State private var confirmPauseForSignIn = false
     @Environment(\.openURL) private var openURL
@@ -21,10 +32,12 @@ struct ContentView: View {
     @AppStorage("vkSessionUsedByTunnel") private var vkSessionUsedByTunnel = false
 
     private var connectionInput: ConnectionInput? {
-        ConnectionInput(shareLink: freeturnLink, callLink: vkLink)
+        guard wireGuard == nil else { return nil }
+        return ConnectionInput(shareLink: freeturnLink, callLink: vkLink)
     }
 
-    private var canStart: Bool { connectionInput != nil }
+    private var canStart: Bool { wireGuard != nil || connectionInput != nil }
+    private var canImport: Bool { !vpn.active && !vpn.starting && !preparingVKSignIn }
 
     private var durableLogURL: URL? {
         let sharedDate = SharedLog.fileModifiedAt ?? .distantPast
@@ -53,13 +66,36 @@ struct ContentView: View {
                         .tint(.orange)
                     }
 
-                    field(title: "freeturn link", placeholder: "freeturn://...", text: $freeturnLink)
-                    if ConnectionInput.usesDirectShare(freeturnLink) {
-                        Text("Direct connection: no call link or VK sign-in needed.")
-                            .font(.footnote).foregroundColor(.secondary)
+                    if wireGuard != nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("WireGuard / AmneziaWG", systemImage: "lock.shield")
+                                .font(.headline)
+                            Text("Direct profile. No FreeTurn link or VK sign-in needed. Only IPv4 traffic is routed through the VPN.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            Button("Use a FreeTurn link instead") {
+                                if ImportedWireGuardStore.remove() { wireGuard = nil }
+                                else { showError("Could not remove the WireGuard profile.") }
+                            }.disabled(!canImport)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        field(title: "VK Calls or VK WorkSpace invite", placeholder: "Paste a call link", text: $vkLink)
+                        field(title: "freeturn link", placeholder: "freeturn://...", text: $freeturnLink)
+                        if ConnectionInput.usesDirectShare(freeturnLink) {
+                            Text("Direct connection: no call link or VK sign-in needed.")
+                                .font(.footnote).foregroundColor(.secondary)
+                        } else {
+                            field(title: "VK Calls or VK WorkSpace invite", placeholder: "Paste a call link", text: $vkLink)
+                        }
                     }
+
+                    Button { importSheet = .camera } label: {
+                        Label("Scan QR code", systemImage: "qrcode.viewfinder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!canImport)
+                    Button("Paste configuration") { importSheet = .paste }
+                        .font(.footnote)
+                        .disabled(!canImport)
 
                     controls
 
@@ -80,6 +116,20 @@ struct ContentView: View {
             .sheet(item: $exportFile) { item in
                 LogShareSheet(url: item.url)
             }
+            .sheet(item: $importSheet, onDismiss: reviewImport) { source in
+                switch source {
+                case .camera: QRScanner(onResult: receiveImport)
+                case .paste: PasteConfigurationView(onResult: receiveImport)
+                }
+            }
+            .confirmationDialog(pendingImport?.title ?? "Import configuration?", isPresented: $confirmImport,
+                                titleVisibility: .visible) {
+                Button("Import", action: applyImport)
+                Button("Cancel", role: .cancel) { pendingImport = nil }
+            } message: { Text(pendingImport?.message ?? "") }
+            .alert("Configuration not imported", isPresented: $showImportError) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(importError) }
             .sheet(isPresented: $showVKSignIn) {
                 VKSignInView { session in
                     vpn.start(freeturnLink: freeturnLink, vkLink: vkLink, clientId: clientId, vkSession: session)
@@ -99,6 +149,60 @@ struct ContentView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func receiveImport(_ text: String) {
+        importText = text
+        importSheet = nil
+    }
+
+    private func showError(_ message: String) {
+        importError = message
+        showImportError = true
+    }
+
+    private func reviewImport() {
+        defer { importText = nil }
+        guard let importText, canImport else { return }
+        guard let payload = ConfigurationImport(importText) else {
+            showError("Use a FreeTurn link, a VK Calls or WorkSpace invite, or a WireGuard configuration.")
+            return
+        }
+        if case .wireGuard(let config) = payload, !VPNController.canImportWireGuard(config) {
+            showError("Use a valid WireGuard or AmneziaWG profile with IPv4 tunnel routes and an IP:port endpoint for each peer.")
+            return
+        }
+        pendingImport = payload
+        confirmImport = true
+    }
+
+    private func applyImport() {
+        defer { pendingImport = nil }
+        guard let pendingImport, canImport else { return }
+        switch pendingImport {
+        case .wireGuard(let config):
+            guard ImportedWireGuardStore.save(config) else {
+                showError("Could not save the WireGuard profile in Keychain.")
+                return
+            }
+            wireGuard = config
+        case .share(let link):
+            guard ImportedWireGuardStore.remove() else {
+                showError("Could not switch from the current WireGuard profile.")
+                return
+            }
+            wireGuard = nil
+            if freeturnLink != link { vkLink = "" }
+            freeturnLink = link
+        case .call(let invite):
+            guard ImportedWireGuardStore.remove() else {
+                showError("Could not switch from the current WireGuard profile.")
+                return
+            }
+            wireGuard = nil
+            if ConnectionInput.usesDirectShare(freeturnLink) { freeturnLink = "" }
+            vkLink = invite
+        }
     }
 
     private func startLogPolling() {
@@ -193,7 +297,9 @@ struct ContentView: View {
                 .disabled(preparingVKSignIn)
             } else {
                 Button {
-                    if connectionInput?.requiresVKAccount != true || vkSessionUsedByTunnel {
+                    if let wireGuard {
+                        vpn.startWireGuard(wireGuard)
+                    } else if connectionInput?.requiresVKAccount != true || vkSessionUsedByTunnel {
                         vpn.start(freeturnLink: freeturnLink, vkLink: vkLink, clientId: clientId)
                     } else {
                         presentVKSignIn()
@@ -265,4 +371,35 @@ private struct LogShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+private struct PasteConfigurationView: View {
+    let onResult: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        NavigationView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Paste a FreeTurn link, call invite, or a WireGuard configuration.")
+                    .font(.footnote).foregroundColor(.secondary)
+                TextEditor(text: $text)
+                    .font(.system(.body, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .accessibilityLabel("Configuration")
+            }
+            .padding()
+            .navigationTitle("Paste configuration")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Continue") { onResult(text) }
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
 }
