@@ -28,6 +28,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private var configJSON = ""
     private var memTicks = 0
     private var cachedHandshakeAge: Int64 = -1
+    private var tunnelStatsEpoch: UInt64 = 0
 
     private let control = ControlServer()
     private let recovery = RecoveryController()
@@ -347,6 +348,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Recovery
 
     private func startRecovery() {
+        recovery.pathLog = { SharedLog.write("[PATH] \($0)") }
         recovery.reconnect = { _ in
             // Core 5.1 retries individual streams itself. Here we rebind the whole
             // path only if that did not restore a viable tunnel.
@@ -356,8 +358,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         recovery.coreFailed = { [weak self] reason in self?.cancelAfterFailure(reason: reason) }
         recovery.phaseChanged = { [weak self] phase, detail in
             SharedLog.write("[RECOVERY] \(phase.rawValue): \(detail)")
-            // Report problems on the physical path without creating a second VPN session.
-            self?.reasserting = (phase == .recovering || phase == .backingOff || phase == .waitingForPath || phase == .offline)
+            // The health timer updates reasserting with the current stream count.
+            if phase == .offline { self?.reasserting = true }
         }
         cachedHandshakeAge = -1
         recovery.start()
@@ -381,6 +383,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         SharedLog.write("[RECOVERY] hard restart: \(reason)")
         cachedHandshakeAge = -1
         var err: NSError?
+        tunnelStatsEpoch &+= 1
         MobileRestart(configJSON, Int(fd), &err)
         if let err {
             SharedLog.write("[RECOVERY] hard restart failed: \(err.localizedDescription)")
@@ -416,7 +419,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return fd
     }
 
-    private func currentHealth() -> RecoveryController.Snapshot {
+    private func currentHealth(sampleTunnel: Bool) -> RecoveryController.Snapshot {
         var snapshot = RecoveryController.Snapshot()
         if let st = MobileGetState() {
             snapshot.state = st.state
@@ -433,17 +436,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             && !SharedLog.snapshotCaptcha().isEmpty {
             snapshot.state = "captcha"
         }
-        // Refreshed every fifth tick: MobileTunnelStats does a device-wide IPC read.
+        // Read WireGuard before the watchdog tick. Frequent samples only during
+        // path verification; do not replay a cached byte sample as fresh data.
+        if sampleTunnel {
+            cachedHandshakeAge = -1
+            if let ts = MobileTunnelStats(), ts.up {
+                cachedHandshakeAge = ts.handshakeAgeSec
+                snapshot.tunnel = .init(epoch: tunnelStatsEpoch, sampledAt: ProcessInfo.processInfo.systemUptime,
+                                        rxBytes: ts.rxBytes, txBytes: ts.txBytes, handshakeAge: ts.handshakeAgeSec)
+            }
+        }
         snapshot.handshakeAge = cachedHandshakeAge
         return snapshot
-    }
-
-    private func refreshHandshakeAge() {
-        guard let st = MobileGetState(), st.streams > 0, let ts = MobileTunnelStats() else {
-            cachedHandshakeAge = -1
-            return
-        }
-        cachedHandshakeAge = ts.handshakeAgeSec
     }
 
     private func startHealthTimer() {
@@ -455,11 +459,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         t.setEventHandler { [weak self] in
             guard let self, self.started, self.sessionGeneration == generation else { return }
             self.lastHealthTick = Date()
-            self.recovery.tick(self.currentHealth())
+            let health = self.currentHealth(sampleTunnel: self.memTicks % 5 == 0 ||
+                                             self.recovery.samplesWireGuardFrequently)
+            self.recovery.tick(health)
+            guard self.started, self.sessionGeneration == generation else { return }
+            let phase = self.recovery.phase
+            let workingRelay = self.recovery.isCheckingPath && health.streams > 0 &&
+                               health.state == "connected"
+            // With a usable subset of streams, let iOS send traffic to prove
+            // or disprove the route instead of holding it in reasserting.
+            self.reasserting = phase == .offline ||
+                ((phase == .recovering || phase == .backingOff || phase == .waitingForPath) && !workingRelay)
             self.memTicks += 1
-            if self.memTicks % 5 == 0 {
-                self.refreshHandshakeAge()
-            }
             if self.memTicks % 30 == 0 {
                 SharedLog.write("[MEM] \(MobileMemStats())")
             }

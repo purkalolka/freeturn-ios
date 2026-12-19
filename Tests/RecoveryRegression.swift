@@ -33,7 +33,7 @@ enum RecoveryRegression {
         func tick(
             _ state: String = "connected", streams: Int = 6, total: Int = 6,
             rx: Int64 = 0, tx: Int64 = 0, rxRate: Int64 = 0, txRate: Int64 = 0,
-            handshake: Int64 = -1
+            handshake: Int64 = -1, wgRX: Int64? = nil, wgTX: Int64 = 0, epoch: UInt64 = 0
         ) {
             var sample = RecoveryController.Snapshot()
             sample.state = state
@@ -44,6 +44,10 @@ enum RecoveryRegression {
             sample.rxRate = rxRate
             sample.txRate = txRate
             sample.handshakeAge = handshake
+            if let wgRX {
+                sample.tunnel = .init(epoch: epoch, sampledAt: clock.time, rxBytes: wgRX,
+                                      txBytes: wgTX, handshakeAge: handshake)
+            }
             controller.tick(sample)
         }
     }
@@ -177,11 +181,12 @@ enum RecoveryRegression {
         s.controller.noteConnectivity(true)
         try check(s.controller.phase == .captcha && s.events == ["reconnect"],
                   "A manual challenge must not trigger background retries")
-        s.tick()
+        s.tick(wgRX: 100)
+        try check(s.events == ["reconnect", "reconnect"], "Deferred settled path can reconnect after verification ends")
         s.advance(12)
-        s.tick(rx: 8_192)
-        try check(s.controller.phase == .healthy && s.events == ["reconnect"],
-                  "A completed challenge with fresh RX should finish active recovery")
+        s.tick(rx: 8_192, wgRX: 200)
+        try check(s.controller.phase == .healthy && s.events == ["reconnect", "reconnect"],
+                  "Only fresh WireGuard RX on the latest path confirms recovery")
     }
 
     private static func authWaitDoesNotRetry() throws {
@@ -294,7 +299,7 @@ enum RecoveryRegression {
         s.advance(1)
         s.tick("connecting", streams: 0)
         s.advance(2)
-        s.tick(rx: 4_096)
+        s.tick(rx: 4_096, handshake: 0, wgRX: 4_096)
         try check(s.controller.phase == .healthy, "A new generation restored all streams and traffic")
         s.advance(4)
         s.controller.notePathChange("wifi|en0")
@@ -310,18 +315,18 @@ enum RecoveryRegression {
         s.controller.policy.recoveryDeadline = 5
         s.controller.policy.backoff = [4]
         s.controller.policy.exhaustedCooldown = 20
-        s.tick(streams: 2)
+        s.tick(streams: 0)
         s.controller.notePathChange("cellular")
-        s.tick(streams: 2)
+        s.tick(streams: 0)
         s.advance(6)
-        s.tick(streams: 2)
+        s.tick(streams: 0)
         s.advance(5)
-        s.tick(streams: 2)
+        s.tick(streams: 0)
         try check(s.controller.phase == .waitingForPath, "An unsuccessful episode must reach cooldown")
         for i in 1...4 {
             s.advance(4)
             s.controller.notePathChange("path-\(i)")
-            s.tick(streams: 2)
+            s.tick(streams: 0)
         }
         try check(s.events == ["reconnect"], "Changing paths must not bypass cooldown")
         s.advance(5)
@@ -350,6 +355,71 @@ enum RecoveryRegression {
         s.advance(1)
         s.tick(streams: 2, rx: 2_000)
         try check(s.events == ["reconnect", "reconnect"], "Backoff may not exceed its cap")
+    }
+
+    private static func lteRelayReadyButWireGuardSilent() throws {
+        let s = Scenario()
+        s.controller.policy.pathTrafficDeadline = 12
+        s.controller.policy.backoff = [4]
+        s.tick(handshake: 57, wgRX: 1000)
+        s.controller.notePathChange("cellular|pdp_ip0")
+        s.tick(handshake: 57, wgRX: 1000)
+        s.advance(2)
+        s.tick(streams: 8, rx: 1000, handshake: 59, wgRX: 1000, wgTX: 4096)
+        for i in 1...3 {
+            s.advance(4)
+            s.tick(streams: min(12, 8 + i * 2), rx: Int64(1000 + i * 500),
+                   handshake: Int64(59 + i * 4), wgRX: 1000, wgTX: Int64(4096 + i))
+        }
+        try check(s.events == ["reconnect"] && s.controller.phase == .backingOff,
+                  "Even 12/12 with relay RX must not count as WireGuard recovery")
+        s.advance(4)
+        s.tick(handshake: 75, wgRX: 1000, wgTX: 4200)
+        try check(s.events == ["reconnect", "reconnect"], "Demand deadline should schedule a bounded retry")
+    }
+
+    private static func partialPathWithRealReplyIsUsable() throws {
+        let s = Scenario()
+        s.tick(handshake: 57, wgRX: 100)
+        s.controller.notePathChange("cellular")
+        s.tick(handshake: 57, wgRX: 100)
+        s.advance(4)
+        s.tick(streams: 8, handshake: 61, wgRX: 200, wgTX: 100)
+        try check(s.controller.phase == .healthy && s.events == ["reconnect"],
+                  "Fresh WireGuard RX should confirm a partial relay path without another restart")
+    }
+
+    private static func newWifiSupersedesLteProof() throws {
+        let s = Scenario()
+        s.tick(handshake: 57, wgRX: 100)
+        s.controller.notePathChange("cellular")
+        s.tick(handshake: 57, wgRX: 100)
+        s.advance(4)
+        s.controller.notePathChange("wifi")
+        s.tick(handshake: 0, wgRX: 400)
+        try check(s.controller.phase == .recovering && s.events == ["reconnect", "reconnect"],
+                  "A newly settled path must outrank evidence from the previous path")
+        s.advance(4)
+        s.tick(handshake: 4, wgRX: 400)
+        try check(s.controller.phase != .healthy, "Old path handshake must not carry over")
+        s.advance(2)
+        s.tick(streams: 9, handshake: 0, wgRX: 500)
+        try check(s.controller.phase == .healthy && s.events == ["reconnect", "reconnect"],
+                  "New path proof must not wait for missing relay streams")
+    }
+
+    private static func idleHandoffAndCounterResetDoNotFakeSuccess() throws {
+        let s = Scenario()
+        s.tick(handshake: 57, wgRX: 10000, wgTX: 10000)
+        s.controller.notePathChange("cellular")
+        s.tick(handshake: 57, wgRX: 10000, wgTX: 10000)
+        s.advance(12)
+        s.tick(streams: 8, handshake: -1, wgRX: 100, wgTX: 100, epoch: 1)
+        try check(s.controller.phase == .waiting && s.events == ["reconnect"],
+                  "Counter resets and no fresh demand must not confirm or restart an idle path")
+        s.advance(240)
+        s.tick(streams: 8, handshake: -1, wgRX: 100, wgTX: 100, epoch: 1)
+        try check(s.events == ["reconnect"], "Idle partial path should not restart in a loop")
     }
 
     private static func terminalCoreErrorDoesNotRetry() throws {
@@ -384,6 +454,10 @@ enum RecoveryRegression {
             ("successful handoff resets consecutive failure count", successfulHardRecoveryReopensBudget),
             ("path flaps respect exhaustion cooldown and auth pause", pathFlapsCannotBypassCooldown),
             ("recovery and backoff hard limits", progressCannotExtendRecoveryIndefinitely),
+            ("LTE relay readiness is not WireGuard recovery", lteRelayReadyButWireGuardSilent),
+            ("partial relay with a WireGuard reply", partialPathWithRealReplyIsUsable),
+            ("settled Wi-Fi supersedes LTE recovery", newWifiSupersedesLteProof),
+            ("idle handoff and counter epoch reset", idleHandoffAndCounterResetDoNotFakeSuccess),
             ("terminal core error", terminalCoreErrorDoesNotRetry),
         ]
         for (name, test) in cases {

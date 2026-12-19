@@ -4,6 +4,14 @@ import Foundation
 /// relay stream; the extension recycles the whole path only for persistent failures,
 /// then escalates to a bounded hard restart. All calls are on the provider's work queue.
 final class RecoveryController {
+    struct TunnelSample {
+        var epoch: UInt64
+        var sampledAt: TimeInterval
+        var rxBytes: Int64
+        var txBytes: Int64
+        var handshakeAge: Int64
+    }
+
     struct Snapshot {
         var state = "idle"
         var streams = 0
@@ -14,6 +22,7 @@ final class RecoveryController {
         var txRate: Int64 = 0
         /// Seconds since the last WireGuard handshake, -1 if unavailable.
         var handshakeAge: Int64 = -1
+        var tunnel: TunnelSample?
     }
 
     enum Phase: String {
@@ -31,6 +40,8 @@ final class RecoveryController {
         var exhaustedCooldown: TimeInterval = 120
         var maxBackoff: TimeInterval = 120
         var recoverySettle: TimeInterval = 10
+        var pathTrafficDeadline: TimeInterval = 12
+        var pathDemandMinTXBytes: Int64 = 128
         var healthyReset: TimeInterval = 300
         var connectingGrace: TimeInterval = 180
         var handshakeStale: Int64 = 140
@@ -51,6 +62,7 @@ final class RecoveryController {
     /// Only a core-reported error may cancel the tunnel and persist a failure marker.
     var coreFailed: ((String) -> Void)?
     var phaseChanged: ((Phase, String) -> Void)?
+    var pathLog: ((String) -> Void)?
 
     private let monotonicNow: () -> TimeInterval
     private let jitter: () -> Double
@@ -74,6 +86,20 @@ final class RecoveryController {
     private var progressPhase: Phase = .idle
     private var progressDetail = ""
     private var pendingPath: String?
+    private var lastPathKey: String?
+    private var pathID: UInt64 = 0
+    private var pathProbe: PathProbe?
+    private var lastTunnelSample: TunnelSample?
+    var samplesWireGuardFrequently: Bool { pendingPath != nil || pathProbe != nil }
+    var isCheckingPath: Bool { pathProbe != nil }
+
+    private struct PathProbe {
+        var startedWall: TimeInterval
+        var previous: TunnelSample?
+        var demandSince: TimeInterval?
+        var proof: String?
+        var nextLog: TimeInterval
+    }
 
     private var startedAt: TimeInterval = 0
     private var last = Snapshot(state: "connecting")
@@ -103,6 +129,10 @@ final class RecoveryController {
         pausedAt = nil
         pausedDuration = 0
         pendingPath = nil
+        lastPathKey = nil
+        pathID = 0
+        pathProbe = nil
+        lastTunnelSample = nil
         startedAt = activeTime
         last = Snapshot(state: "connecting")
         streamsChangedAt = startedAt
@@ -121,6 +151,9 @@ final class RecoveryController {
     func stop() {
         running = false
         pendingPath = nil
+        lastPathKey = nil
+        pathProbe = nil
+        lastTunnelSample = nil
         sleeping = false
         userPause = nil
         pausedAt = nil
@@ -158,12 +191,15 @@ final class RecoveryController {
         } else {
             // An offline period is not health and doesn't repay the retry budget.
             healthySince = nil
+            lastPathKey = nil
         }
     }
 
     func notePathChange(_ key: String) {
-        guard running, progressPhase != .failed else { return }
+        guard running, progressPhase != .failed, lastPathKey != key else { return }
+        lastPathKey = key
         pendingPath = "network path \(key)"
+        pathLog?("settled \(key); phase=\(phase.rawValue)")
     }
 
     func requestSoftRecovery(_ reason: String) {
@@ -174,15 +210,18 @@ final class RecoveryController {
             guard let until = exhaustedUntil, now >= until else { return }
             resetLadder()
         }
-        // A manual reconnect covers a pending physical path notification too.
+        // A manual reconnect still verifies the newest pending path, if any.
+        let path = pendingPath
         pendingPath = nil
-        trigger(.reconnect, reason: reason, now: now)
+        if path != nil { pathID &+= 1 }
+        trigger(.reconnect, reason: path ?? reason, now: now, path: path)
     }
 
     // MARK: - Observe
 
     func tick(_ snapshot: Snapshot) {
         guard running, progressPhase != .failed else { return }
+        if let sample = snapshot.tunnel { lastTunnelSample = sample }
         // A terminal core error is not stalled transport. Android stops here instead
         // of restarting credentials or the same invalid session in a loop.
         if snapshot.state == "error" {
@@ -215,6 +254,14 @@ final class RecoveryController {
             streamsChangedAt = activeTime
             clearDemand()
             connectingSince = nil
+            // Do not attribute samples taken during sleep, offline, or auth.
+            if var probe = pathProbe {
+                probe.previous = snapshot.tunnel
+                probe.startedWall = monotonicNow()
+                probe.demandSince = nil
+                probe.proof = nil
+                pathProbe = probe
+            }
         }
         guard pausedAt == nil else { return }
 
@@ -248,6 +295,34 @@ final class RecoveryController {
         }
         last = snapshot
 
+        // Supersede work on an old interface, without refunding retries or
+        // interrupting a scheduled backoff or exhausted-path cooldown.
+        if let path = pendingPath, progressPhase != .waitingForPath,
+           progressPhase != .backingOff, now - lastTriggerAt >= 3 {
+            pendingPath = nil
+            pathID &+= 1
+            if isRecovering { pathLog?("path=\(pathID) supersedes previous recovery") }
+            trigger(.reconnect, reason: path, now: now, path: path)
+            return
+        }
+
+        if pathProbe != nil {
+            observePathTraffic(snapshot, now: now, relayTX: txDelta, relayRX: rxGrew)
+            if let proof = pathProbe?.proof, snapshot.streams > 0, pendingPath == nil {
+                pathLog?("path=\(pathID) confirmed proof=\(proof) relay=\(snapshot.streams)/\(snapshot.total)")
+                pathProbe = nil
+                recoveringSince = nil
+                resetLadder()
+                markHealthy(snapshot, now: now)
+                return
+            }
+            if progressPhase == .waiting, let demand = pathProbe?.demandSince,
+               now - demand >= policy.pathTrafficDeadline {
+                scheduleRetry(snapshot, now: now, reason: "no WireGuard response to traffic")
+                return
+            }
+        }
+
         switch progressPhase {
         case .recovering:
             checkRecovery(snapshot, now: now)
@@ -255,7 +330,7 @@ final class RecoveryController {
         case .backingOff:
             guard let until = backoffUntil, let next = pendingAction else { return }
             // If the core healed by itself during backoff, don't interrupt it.
-            if pendingPath == nil && isConverged(snapshot) && rxGrew {
+            if pathProbe == nil && pendingPath == nil && isConverged(snapshot) && rxGrew {
                 resetLadder()
                 markHealthy(snapshot, now: now)
             } else if now >= until {
@@ -263,18 +338,20 @@ final class RecoveryController {
                 backoffUntil = nil
                 let path = pendingPath
                 pendingPath = nil
+                if path != nil { pathID &+= 1 }
                 perform(next, reason: path ?? "after backoff", now: now, path: path)
             }
             return
         case .waitingForPath:
             // Keep the extension alive. Core redial can still restore traffic,
             // but path flaps cannot spend a new budget during the cooldown.
-            if pendingPath == nil && isConverged(snapshot) && rxGrew {
+            if pathProbe == nil && pendingPath == nil && isConverged(snapshot) && rxGrew {
                 resetLadder()
                 markHealthy(snapshot, now: now)
             } else if let until = exhaustedUntil, now >= until, let path = pendingPath {
                 pendingPath = nil
                 resetLadder()
+                pathID &+= 1
                 trigger(.reconnect, reason: path, now: now, path: path)
             }
             return
@@ -282,11 +359,8 @@ final class RecoveryController {
             break
         }
 
-        if let path = pendingPath, now - lastTriggerAt >= 3 {
-            pendingPath = nil
-            trigger(.reconnect, reason: path, now: now, path: path)
-            return
-        }
+        // Idle paths stay usable for the first packet without claiming recovery.
+        if pathProbe != nil, progressPhase == .waiting, snapshot.streams > 0 { return }
         if snapshot.state == "idle" {
             if now - startedAt >= 10 { trigger(.hard, reason: "session ended", now: now) }
             return
@@ -355,6 +429,11 @@ final class RecoveryController {
             return
         }
 
+        if path != nil || pathProbe != nil {
+            pathProbe = PathProbe(startedWall: monotonicNow(), previous: lastTunnelSample,
+                                  demandSince: nil, proof: nil, nextLog: now)
+            pathLog?("path=\(pathID) action=\(action.rawValue) reason=\(reason) relay=\(last.streams)/\(last.total) soft=\(reconnectAttempts) hard=\(hardAttempts)")
+        }
         lastAction = action
         recoveringSince = now
         lastProgressAt = now
@@ -374,9 +453,20 @@ final class RecoveryController {
 
     private func checkRecovery(_ snapshot: Snapshot, now: TimeInterval) {
         guard let since = recoveringSince else { return }
+        if let probe = pathProbe {
+            if let demand = probe.demandSince, now - demand >= policy.pathTrafficDeadline {
+                scheduleRetry(snapshot, now: now, reason: "no WireGuard response to traffic")
+            } else if probe.demandSince == nil, snapshot.streams > 0, now - since >= policy.recoverySettle {
+                setProgress(.waiting, "relay \(snapshot.streams)/\(snapshot.total); waiting for WireGuard traffic")
+            } else if now - since >= policy.recoveryMaxDuration ||
+                        (snapshot.streams == 0 && now - since >= policy.recoveryDeadline) {
+                scheduleRetry(snapshot, now: now, reason: "path validation deadline")
+            }
+            return
+        }
         // Immediately after the request, an old healthy snapshot can still be in the
         // core. It takes actual transition or inbound progress before calling it fixed.
-        if isConverged(snapshot), recoverySawChange, now - since >= policy.recoverySettle {
+        if pendingPath == nil, isConverged(snapshot), recoverySawChange, now - since >= policy.recoverySettle {
             recoveringSince = nil
             // A confirmed new generation recovered; only count consecutive failures.
             resetLadder()
@@ -385,6 +475,41 @@ final class RecoveryController {
         }
         guard now - since >= policy.recoveryMaxDuration ||
                 now - max(since, lastProgressAt ?? since) >= policy.recoveryDeadline else { return }
+        scheduleRetry(snapshot, now: now, reason: "recovery deadline")
+    }
+
+    private func observePathTraffic(_ snapshot: Snapshot, now: TimeInterval, relayTX: Int64, relayRX: Bool) {
+        guard var probe = pathProbe else { return }
+        var rxDelta: Int64 = 0
+        var txDelta: Int64 = 0
+        if let sample = snapshot.tunnel, sample.sampledAt > probe.startedWall {
+            if let previous = probe.previous, previous.epoch == sample.epoch {
+                if sample.rxBytes >= previous.rxBytes { rxDelta = sample.rxBytes - previous.rxBytes }
+                if sample.txBytes >= previous.txBytes { txDelta = sample.txBytes - previous.txBytes }
+            }
+            // Go truncates age to seconds: use the conservative lower bound.
+            if sample.handshakeAge >= 0,
+               sample.sampledAt - Double(sample.handshakeAge) - 1 > probe.startedWall {
+                probe.proof = "fresh-handshake"
+            } else if rxDelta > 0 {
+                probe.proof = "wireguard-rx"
+            }
+            probe.previous = sample
+        }
+        if txDelta >= policy.pathDemandMinTXBytes ||
+            (snapshot.tunnel == nil && relayTX >= policy.blackholeMinTxBytes) {
+            probe.demandSince = probe.demandSince ?? now
+        }
+        if now >= probe.nextLog {
+            let sinceDemand = probe.demandSince.map { String(Int(now - $0)) } ?? "none"
+            let evidence = snapshot.tunnel.map { "wgRx=\($0.rxBytes) wgTx=\($0.txBytes) wgRxDelta=\(rxDelta) wgTxDelta=\(txDelta) wgEpoch=\($0.epoch) handshakeAge=\($0.handshakeAge)" } ?? "wgStats=unavailable"
+            pathLog?("path=\(pathID) phase=\(phase.rawValue) relay=\(snapshot.streams)/\(snapshot.total) relayTxDelta=\(relayTX) relayRxProgress=\(relayRX) \(evidence) demandAge=\(sinceDemand)")
+            probe.nextLog = now + 10
+        }
+        pathProbe = probe
+    }
+
+    private func scheduleRetry(_ snapshot: Snapshot, now: TimeInterval, reason: String) {
         recoveringSince = nil
         let preferred: Action = lastAction == .hard || snapshot.state == "idle"
             ? .hard : .reconnect
@@ -395,7 +520,7 @@ final class RecoveryController {
         let delay = min(policy.maxBackoff, max(0, base * jitter()))
         pendingAction = next
         backoffUntil = now + delay
-        setProgress(.backingOff, "\(next.rawValue) in \(Int(delay))s")
+        setProgress(.backingOff, "\(next.rawValue) in \(Int(delay))s: \(reason)")
     }
 
     private func isConverged(_ snapshot: Snapshot) -> Bool {
