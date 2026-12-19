@@ -353,11 +353,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             MobileReconnect()
         }
         recovery.hardRecovery = { [weak self] reason in self?.restartSession(reason: reason) }
-        recovery.giveUp = { [weak self] reason in self?.cancelAfterFailure(reason: reason) }
+        recovery.coreFailed = { [weak self] reason in self?.cancelAfterFailure(reason: reason) }
         recovery.phaseChanged = { [weak self] phase, detail in
             SharedLog.write("[RECOVERY] \(phase.rawValue): \(detail)")
             // Report problems on the physical path without creating a second VPN session.
-            self?.reasserting = (phase == .recovering || phase == .backingOff || phase == .offline)
+            self?.reasserting = (phase == .recovering || phase == .backingOff || phase == .waitingForPath || phase == .offline)
         }
         cachedHandshakeAge = -1
         recovery.start()

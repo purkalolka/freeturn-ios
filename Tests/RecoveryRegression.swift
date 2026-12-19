@@ -22,7 +22,7 @@ enum RecoveryRegression {
             controller = RecoveryController(now: { time.time }, jitter: { 1 })
             controller.reconnect = { [weak self] _ in self?.events.append("reconnect") }
             controller.hardRecovery = { [weak self] _ in self?.events.append("hard") }
-            controller.giveUp = { [weak self] _ in self?.events.append("giveUp") }
+            controller.coreFailed = { [weak self] _ in self?.events.append("giveUp") }
             controller.start()
         }
 
@@ -269,11 +269,87 @@ enum RecoveryRegression {
         s.tick(streams: 4)
         s.advance(5)
         s.tick(streams: 4)
-        try check(s.controller.phase == .failed && s.events == ["reconnect", "hard", "giveUp"],
-                  "Hard-retry budget exhaustion must give up once")
+        try check(s.controller.phase == .waitingForPath && s.events == ["reconnect", "hard"],
+                  "Network retry exhaustion must not cancel the tunnel")
         s.advance(120)
         s.tick(streams: 4)
-        try check(s.events == ["reconnect", "hard", "giveUp"], "Terminal failure must not loop")
+        try check(s.events == ["reconnect", "hard"], "No retry without a fresh path or user request")
+    }
+
+    private static func successfulHardRecoveryReopensBudget() throws {
+        let s = Scenario()
+        s.controller.policy.maxReconnect = 0
+        s.controller.policy.maxHard = 2
+        s.controller.policy.recoveryDeadline = 5
+        s.controller.policy.recoverySettle = 2
+        s.controller.policy.backoff = [4]
+        s.tick()
+        s.controller.notePathChange("cellular|pdp_ip0")
+        s.tick()
+        s.advance(6)
+        s.tick(streams: 0)
+        s.advance(5)
+        s.tick(streams: 0)
+        try check(s.events == ["hard", "hard"], "Second hard attempt should spend the old episode budget")
+        s.advance(1)
+        s.tick("connecting", streams: 0)
+        s.advance(2)
+        s.tick(rx: 4_096)
+        try check(s.controller.phase == .healthy, "A new generation restored all streams and traffic")
+        s.advance(4)
+        s.controller.notePathChange("wifi|en0")
+        s.tick(rx: 4_096)
+        try check(s.controller.phase == .recovering && s.events == ["hard", "hard", "hard"],
+                  "A new settled path after recovery must not inherit the exhausted budget")
+    }
+
+    private static func pathFlapsCannotBypassCooldown() throws {
+        let s = Scenario()
+        s.controller.policy.maxReconnect = 1
+        s.controller.policy.maxHard = 0
+        s.controller.policy.recoveryDeadline = 5
+        s.controller.policy.backoff = [4]
+        s.controller.policy.exhaustedCooldown = 20
+        s.tick(streams: 2)
+        s.controller.notePathChange("cellular")
+        s.tick(streams: 2)
+        s.advance(6)
+        s.tick(streams: 2)
+        s.advance(5)
+        s.tick(streams: 2)
+        try check(s.controller.phase == .waitingForPath, "An unsuccessful episode must reach cooldown")
+        for i in 1...4 {
+            s.advance(4)
+            s.controller.notePathChange("path-\(i)")
+            s.tick(streams: 2)
+        }
+        try check(s.events == ["reconnect"], "Changing paths must not bypass cooldown")
+        s.advance(5)
+        s.tick("auth_required", streams: 0)
+        try check(s.events == ["reconnect"], "A new path must not bypass a pending sign-in")
+        s.tick("connected", streams: 2)
+        try check(s.events == ["reconnect", "reconnect"], "Only one retry on the newest settled path")
+    }
+
+    private static func progressCannotExtendRecoveryIndefinitely() throws {
+        let s = Scenario()
+        s.controller.policy.recoveryDeadline = 10
+        s.controller.policy.recoveryMaxDuration = 20
+        s.controller.policy.maxBackoff = 3
+        s.controller.policy.backoff = [120]
+        s.tick(streams: 2)
+        s.controller.requestSoftRecovery("manual")
+        for i in 1...4 {
+            s.advance(5)
+            s.tick(streams: 2, rx: Int64(i * 500))
+        }
+        try check(s.controller.phase == .backingOff, "Partial RX cannot extend recovery beyond the hard limit")
+        s.advance(2)
+        s.tick(streams: 2, rx: 2_000)
+        try check(s.events == ["reconnect"], "Must still honour backoff")
+        s.advance(1)
+        s.tick(streams: 2, rx: 2_000)
+        try check(s.events == ["reconnect", "reconnect"], "Backoff may not exceed its cap")
     }
 
     private static func terminalCoreErrorDoesNotRetry() throws {
@@ -305,6 +381,9 @@ enum RecoveryRegression {
             ("stale snapshot guard", oldSnapshotDoesNotFakeSuccess),
             ("sleep interval exclusion", sleepTimeIsNotRecoveryTime),
             ("bounded escalation", boundedEscalation),
+            ("successful handoff resets consecutive failure count", successfulHardRecoveryReopensBudget),
+            ("path flaps respect exhaustion cooldown and auth pause", pathFlapsCannotBypassCooldown),
+            ("recovery and backoff hard limits", progressCannotExtendRecoveryIndefinitely),
             ("terminal core error", terminalCoreErrorDoesNotRetry),
         ]
         for (name, test) in cases {

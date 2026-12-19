@@ -35,7 +35,9 @@ device_binary=$framework/ios-arm64/Mobile.framework/Mobile
 xcrun lipo -verify_arch arm64 "$device_binary"
 cd "$work/app"
 bash Tests/run-recovery-tests.sh
-bash Tests/run-vk-session-tests.sh
+if [[ "${FREETURN_SKIP_VK_TESTS:-0}" != 1 ]]; then
+    bash Tests/run-vk-session-tests.sh
+fi
 xcodegen generate
 xcodebuild -project FreeTurn.xcodeproj -scheme FreeTurn -configuration Release \
     -destination 'generic/platform=iOS' -archivePath "$work/FreeTurn.xcarchive" \

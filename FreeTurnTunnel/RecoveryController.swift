@@ -17,7 +17,7 @@ final class RecoveryController {
     }
 
     enum Phase: String {
-        case idle, healthy, waiting, recovering, backingOff, offline, authentication, captcha, failed
+        case idle, healthy, waiting, recovering, backingOff, waitingForPath, offline, authentication, captcha, failed
     }
 
     struct Policy {
@@ -27,6 +27,9 @@ final class RecoveryController {
         var blackholeGrace: TimeInterval = 8
         var blackholeMinTxBytes: Int64 = 4096
         var recoveryDeadline: TimeInterval = 75
+        var recoveryMaxDuration: TimeInterval = 150
+        var exhaustedCooldown: TimeInterval = 120
+        var maxBackoff: TimeInterval = 120
         var recoverySettle: TimeInterval = 10
         var healthyReset: TimeInterval = 300
         var connectingGrace: TimeInterval = 180
@@ -37,7 +40,7 @@ final class RecoveryController {
     }
 
     private enum Action: String {
-        case reconnect, hard, giveUp
+        case reconnect, hard, exhausted
     }
 
     var policy = Policy()
@@ -45,7 +48,8 @@ final class RecoveryController {
     var reconnect: ((String) -> Void)?
     /// Stop the Go session and start it on a fresh duplicate of the provider's TUN fd.
     var hardRecovery: ((String) -> Void)?
-    var giveUp: ((String) -> Void)?
+    /// Only a core-reported error may cancel the tunnel and persist a failure marker.
+    var coreFailed: ((String) -> Void)?
     var phaseChanged: ((Phase, String) -> Void)?
 
     private let monotonicNow: () -> TimeInterval
@@ -58,7 +62,7 @@ final class RecoveryController {
 
     private(set) var phase: Phase = .idle
     var isRecovering: Bool { progressPhase == .recovering || progressPhase == .backingOff }
-    var canProbeOnWake: Bool { running && pausedAt == nil && !isRecovering && phase != .failed }
+    var canProbeOnWake: Bool { running && pausedAt == nil && !isRecovering && phase != .failed && phase != .waitingForPath }
 
     private var running = false
     private var online = true
@@ -85,6 +89,7 @@ final class RecoveryController {
     private var recoverySawChange = false
     private var backoffUntil: TimeInterval?
     private var pendingAction: Action?
+    private var exhaustedUntil: TimeInterval?
     private var reconnectAttempts = 0
     private var hardAttempts = 0
     private var lastAction: Action = .reconnect
@@ -165,6 +170,10 @@ final class RecoveryController {
         guard running, pausedAt == nil, !isRecovering, progressPhase != .failed else { return }
         let now = activeTime
         guard now - lastTriggerAt >= 3 else { return }
+        if progressPhase == .waitingForPath {
+            guard let until = exhaustedUntil, now >= until else { return }
+            resetLadder()
+        }
         // A manual reconnect covers a pending physical path notification too.
         pendingPath = nil
         trigger(.reconnect, reason: reason, now: now)
@@ -178,7 +187,11 @@ final class RecoveryController {
         // of restarting credentials or the same invalid session in a loop.
         if snapshot.state == "error" {
             userPause = nil
-            perform(.giveUp, reason: "core reported a terminal error", now: activeTime)
+            pendingPath = nil
+            resetLadder()
+            let reason = "core reported a terminal error"
+            setProgress(.failed, "giving up: \(reason)")
+            coreFailed?(reason)
             return
         }
         let wasPaused = pausedAt != nil
@@ -243,14 +256,26 @@ final class RecoveryController {
             guard let until = backoffUntil, let next = pendingAction else { return }
             // If the core healed by itself during backoff, don't interrupt it.
             if pendingPath == nil && isConverged(snapshot) && rxGrew {
-                pendingAction = nil
-                backoffUntil = nil
+                resetLadder()
                 markHealthy(snapshot, now: now)
             } else if now >= until {
                 pendingAction = nil
                 backoffUntil = nil
+                let path = pendingPath
                 pendingPath = nil
-                perform(next, reason: "after backoff", now: now)
+                perform(next, reason: path ?? "after backoff", now: now, path: path)
+            }
+            return
+        case .waitingForPath:
+            // Keep the extension alive. Core redial can still restore traffic,
+            // but path flaps cannot spend a new budget during the cooldown.
+            if pendingPath == nil && isConverged(snapshot) && rxGrew {
+                resetLadder()
+                markHealthy(snapshot, now: now)
+            } else if let until = exhaustedUntil, now >= until, let path = pendingPath {
+                pendingPath = nil
+                resetLadder()
+                trigger(.reconnect, reason: path, now: now, path: path)
             }
             return
         default:
@@ -259,7 +284,7 @@ final class RecoveryController {
 
         if let path = pendingPath, now - lastTriggerAt >= 3 {
             pendingPath = nil
-            trigger(.reconnect, reason: path, now: now)
+            trigger(.reconnect, reason: path, now: now, path: path)
             return
         }
         if snapshot.state == "idle" {
@@ -309,24 +334,24 @@ final class RecoveryController {
 
     // MARK: - Decide
 
-    private func trigger(_ preferred: Action, reason: String, now: TimeInterval) {
+    private func trigger(_ preferred: Action, reason: String, now: TimeInterval, path: String? = nil) {
         guard now - lastTriggerAt >= 3 else { return }
         let needsHard = last.state == "idle"
-        perform(allowedAction(needsHard ? .hard : preferred), reason: reason, now: now)
+        perform(allowedAction(needsHard ? .hard : preferred), reason: reason, now: now, path: path)
     }
 
     private func allowedAction(_ preferred: Action) -> Action {
         if preferred == .reconnect && reconnectAttempts < policy.maxReconnect { return .reconnect }
-        if preferred != .giveUp && hardAttempts < policy.maxHard { return .hard }
-        return .giveUp
+        if hardAttempts < policy.maxHard { return .hard }
+        return .exhausted
     }
 
-    private func perform(_ action: Action, reason: String, now: TimeInterval) {
+    private func perform(_ action: Action, reason: String, now: TimeInterval, path: String? = nil) {
         lastTriggerAt = now
-        if action == .giveUp {
-            pendingPath = nil
-            setProgress(.failed, "giving up: \(reason)")
-            giveUp?(reason)
+        if action == .exhausted {
+            pendingPath = path
+            exhaustedUntil = now + policy.exhaustedCooldown
+            setProgress(.waitingForPath, "retry budget exhausted: \(reason); waiting for a settled path or traffic")
             return
         }
 
@@ -353,10 +378,13 @@ final class RecoveryController {
         // core. It takes actual transition or inbound progress before calling it fixed.
         if isConverged(snapshot), recoverySawChange, now - since >= policy.recoverySettle {
             recoveringSince = nil
+            // A confirmed new generation recovered; only count consecutive failures.
+            resetLadder()
             markHealthy(snapshot, now: now)
             return
         }
-        guard now - max(since, lastProgressAt ?? since) >= policy.recoveryDeadline else { return }
+        guard now - since >= policy.recoveryMaxDuration ||
+                now - max(since, lastProgressAt ?? since) >= policy.recoveryDeadline else { return }
         recoveringSince = nil
         let preferred: Action = lastAction == .hard || snapshot.state == "idle"
             ? .hard : .reconnect
@@ -364,7 +392,7 @@ final class RecoveryController {
         let attempts = reconnectAttempts + hardAttempts
         let position = max(0, min(attempts - 1, policy.backoff.count - 1))
         let base = policy.backoff.isEmpty ? 0 : policy.backoff[position]
-        let delay = max(0, base * jitter())
+        let delay = min(policy.maxBackoff, max(0, base * jitter()))
         pendingAction = next
         backoffUntil = now + delay
         setProgress(.backingOff, "\(next.rawValue) in \(Int(delay))s")
@@ -386,6 +414,7 @@ final class RecoveryController {
         hardAttempts = 0
         pendingAction = nil
         backoffUntil = nil
+        exhaustedUntil = nil
     }
 
     private func clearDemand() {

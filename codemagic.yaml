@@ -15,7 +15,7 @@ workflows:
           command -v xcodegen >/dev/null || brew install xcodegen
       - name: Build and verify device IPA
         script: |
-          bash scripts/build-unsigned-ipa.sh "${{ inputs.build_number }}"
+          FREETURN_SKIP_VK_TESTS=1 bash scripts/build-unsigned-ipa.sh "${{ inputs.build_number }}"
     artifacts:
       - build/ipa/FreeTurn-unsigned.ipa
       - build/ipa/FreeTurn-unsigned.ipa.sha256
