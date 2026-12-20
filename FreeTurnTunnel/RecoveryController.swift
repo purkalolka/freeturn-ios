@@ -10,6 +10,12 @@ final class RecoveryController {
         var rxBytes: Int64
         var txBytes: Int64
         var handshakeAge: Int64
+
+        // The mobile ABI also returns up=true with these defaults when its
+        // device stats read fails. Never use that zero as a counter baseline.
+        var hasPeerStats: Bool {
+            rxBytes >= 0 && txBytes >= 0 && (rxBytes > 0 || txBytes > 0 || handshakeAge >= 0)
+        }
     }
 
     struct Snapshot {
@@ -42,7 +48,11 @@ final class RecoveryController {
         var recoverySettle: TimeInterval = 10
         var pathTrafficDeadline: TimeInterval = 12
         var pathDemandMinTXBytes: Int64 = 128
-        var healthyReset: TimeInterval = 300
+        // A single 148-byte handshake initiation on a settled path is not application demand.
+        var stationaryDemandMinTXBytes: Int64 = 256
+        // Cover two normal (10 s) WG sampling intervals, but not sparse keepalives.
+        var demandWindow: TimeInterval = 20
+        var sampleMaxAge: TimeInterval = 4
         var connectingGrace: TimeInterval = 180
         var handshakeStale: Int64 = 140
         var backoff: [TimeInterval] = [5, 15, 30, 60, 120]
@@ -62,6 +72,8 @@ final class RecoveryController {
     /// Only a core-reported error may cancel the tunnel and persist a failure marker.
     var coreFailed: ((String) -> Void)?
     var phaseChanged: ((Phase, String) -> Void)?
+    var sampleWireGuard: (() -> TunnelSample?)?
+    var wakeWithDemand: (() -> Void)?
     var pathLog: ((String) -> Void)?
 
     private let monotonicNow: () -> TimeInterval
@@ -73,8 +85,7 @@ final class RecoveryController {
     }
 
     private(set) var phase: Phase = .idle
-    var isRecovering: Bool { progressPhase == .recovering || progressPhase == .backingOff }
-    var canProbeOnWake: Bool { running && pausedAt == nil && !isRecovering && phase != .failed && phase != .waitingForPath }
+    private var isRecovering: Bool { progressPhase == .recovering || progressPhase == .backingOff }
 
     private var running = false
     private var online = true
@@ -87,32 +98,65 @@ final class RecoveryController {
     private var progressDetail = ""
     private var pendingPath: String?
     private var lastPathKey: String?
-    private var pathID: UInt64 = 0
-    private var pathProbe: PathProbe?
-    private var lastTunnelSample: TunnelSample?
-    var samplesWireGuardFrequently: Bool { pendingPath != nil || pathProbe != nil }
-    var isCheckingPath: Bool { pathProbe != nil }
 
-    private struct PathProbe {
-        var startedWall: TimeInterval
-        var previous: TunnelSample?
-        var demandSince: TimeInterval?
-        var proof: String?
-        var nextLog: TimeInterval
+    private enum Origin: String {
+        case stationary, handoff, manual
+    }
+
+    /// Keep a capped byte count in a short interval. Relay and WG counters are
+    /// separate observations of traffic and must never be added together.
+    private struct TXWindow {
+        var started: TimeInterval?
+        var bytes: Int64 = 0
+
+        mutating func add(_ delta: Int64, now: TimeInterval, window: TimeInterval,
+                          minimum: Int64, singleMinimum: Int64 = 0) -> Bool {
+            guard delta > 0 else { return false }
+            if started.map({ now - $0 > window }) ?? true {
+                started = now
+                bytes = 0
+            }
+            let first = bytes == 0
+            bytes += min(delta, minimum - bytes)
+            return bytes >= minimum && (!first || delta >= singleMinimum)
+        }
+    }
+
+    private var episodeID: UInt64 = 0
+    private var verifying: Origin?
+    private var proofBoundary: TimeInterval = 0
+    private var rebindSettlesAt: TimeInterval?
+    private var previousSample: TunnelSample?
+    private var latestEpoch: UInt64?
+    private var nextLog: TimeInterval = 0
+    private var wgTX = TXWindow()
+    private var relayTX = TXWindow()
+    private var demandSince: TimeInterval?
+    private var lastDemandAt: TimeInterval?
+    private var peerReplyAt: TimeInterval?
+    private var proof = ""
+    private var needsBaseline = true
+    private var lastTickWall: TimeInterval?
+    private var wakeProbeUntil: TimeInterval?
+
+    var samplesWireGuardFrequently: Bool {
+        pendingPath != nil || verifying != nil || demandSince != nil || wakeProbeUntil != nil
+    }
+
+    /// The OS must deliver ordinary packets while a usable relay awaits proof.
+    func shouldReassert(_ snapshot: Snapshot) -> Bool {
+        if phase == .offline { return true }
+        let usableRelay = verifying != nil && snapshot.state == "connected" && snapshot.streams > 0
+        return (phase == .recovering || phase == .backingOff || phase == .waitingForPath) && !usableRelay
     }
 
     private var startedAt: TimeInterval = 0
     private var last = Snapshot(state: "connecting")
     private var streamsChangedAt: TimeInterval = 0
     private var inboundAt: TimeInterval?
-    private var demandAt: TimeInterval?
-    private var unansweredAt: TimeInterval?
-    private var unansweredBytes: Int64 = 0
     private var connectingSince: TimeInterval?
-    private var healthySince: TimeInterval?
     private var recoveringSince: TimeInterval?
     private var lastProgressAt: TimeInterval?
-    private var recoverySawChange = false
     private var backoffUntil: TimeInterval?
     private var pendingAction: Action?
     private var exhaustedUntil: TimeInterval?
@@ -130,19 +174,20 @@ final class RecoveryController {
         pausedDuration = 0
         pendingPath = nil
         lastPathKey = nil
-        pathID = 0
-        pathProbe = nil
-        lastTunnelSample = nil
+        episodeID = 0
+        verifying = nil
+        latestEpoch = nil
+        lastTickWall = nil
+        needsBaseline = true
+        rebindSettlesAt = nil
+        resetEvidence()
+        wakeProbeUntil = nil
         startedAt = activeTime
         last = Snapshot(state: "connecting")
         streamsChangedAt = startedAt
-        inboundAt = nil
-        clearDemand()
         connectingSince = nil
-        healthySince = nil
         recoveringSince = nil
         lastProgressAt = nil
-        recoverySawChange = false
         resetLadder()
         lastTriggerAt = -.infinity
         setProgress(.idle, "")
@@ -152,8 +197,8 @@ final class RecoveryController {
         running = false
         pendingPath = nil
         lastPathKey = nil
-        pathProbe = nil
-        lastTunnelSample = nil
+        verifying = nil
+        wakeProbeUntil = nil
         sleeping = false
         userPause = nil
         pausedAt = nil
@@ -170,12 +215,14 @@ final class RecoveryController {
         updatePause()
     }
 
-    func noteWake() {
+    func noteWake(afterLongSleep: Bool = false) {
         guard running else { return }
         sleeping = false
         updatePause()
-        streamsChangedAt = activeTime
-        clearDemand()
+        needsBaseline = true
+        if afterLongSleep && pausedAt == nil && verifying == nil {
+            wakeProbeUntil = activeTime + policy.demandWindow
+        }
     }
 
     /// Called only for a settled physical-path availability event. Returning on the
@@ -187,10 +234,7 @@ final class RecoveryController {
         if available {
             pendingPath = "physical network restored"
             streamsChangedAt = activeTime
-            clearDemand()
         } else {
-            // An offline period is not health and doesn't repay the retry budget.
-            healthySince = nil
             lastPathKey = nil
         }
     }
@@ -213,15 +257,13 @@ final class RecoveryController {
         // A manual reconnect still verifies the newest pending path, if any.
         let path = pendingPath
         pendingPath = nil
-        if path != nil { pathID &+= 1 }
-        trigger(.reconnect, reason: path ?? reason, now: now, path: path)
+        trigger(.reconnect, reason: path ?? reason, now: now, origin: path == nil ? .manual : .handoff)
     }
 
     // MARK: - Observe
 
     func tick(_ snapshot: Snapshot) {
         guard running, progressPhase != .failed else { return }
-        if let sample = snapshot.tunnel { lastTunnelSample = sample }
         // A terminal core error is not stalled transport. Android stops here instead
         // of restarting credentials or the same invalid session in a loop.
         if snapshot.state == "error" {
@@ -233,93 +275,73 @@ final class RecoveryController {
             coreFailed?(reason)
             return
         }
-        let wasPaused = pausedAt != nil
         switch snapshot.state {
         case "auth_required": userPause = .authentication
         case "captcha": userPause = .captcha
         default: userPause = nil
         }
         updatePause()
-        if wasPaused, pausedAt == nil, progressPhase == .recovering,
-           snapshot.state == "connected", last.state != "connected" {
-            // A real core transition while the user was authenticating is progress,
-            // not the unchanged pre-reconnect snapshot.
-            recoverySawChange = true
-            lastProgressAt = activeTime
-        }
-        if wasPaused || pausedAt != nil {
-            // The core can still retry or change counters while we're paused. Rebase;
-            // otherwise its offline/authorization bytes masquerade as fresh progress.
-            last = snapshot
-            streamsChangedAt = activeTime
-            clearDemand()
-            connectingSince = nil
-            // Do not attribute samples taken during sleep, offline, or auth.
-            if var probe = pathProbe {
-                probe.previous = snapshot.tunnel
-                probe.startedWall = monotonicNow()
-                probe.demandSince = nil
-                probe.proof = nil
-                pathProbe = probe
-            }
-        }
         guard pausedAt == nil else { return }
 
         let now = activeTime
-        let rxGrew = snapshot.rxTotal > last.rxTotal
-        let streamsGrew = snapshot.streams > last.streams
-        let txDelta = snapshot.txTotal >= last.txTotal ? snapshot.txTotal - last.txTotal : 0
-        if snapshot.streams != last.streams { streamsChangedAt = now }
-        if snapshot.rxTotal < last.rxTotal || snapshot.txTotal < last.txTotal {
+        let wall = monotonicNow()
+        if needsBaseline || lastTickWall.map({ wall - $0 > policy.demandWindow }) == true {
+            // A timer can be suspended without a tick between sleep and wake.
+            // Baseline both counter families before attributing any new bytes.
+            resetEvidence()
+            readBaseline()
+            streamsChangedAt = now
+            connectingSince = nil
+            last = snapshot
+            needsBaseline = false
+        }
+        lastTickWall = wall
+        let relayReset = snapshot.txTotal < last.txTotal || snapshot.rxTotal < last.rxTotal
+        let relayDelta = relayReset ? 0 : snapshot.txTotal - last.txTotal
+        let relayRX = !relayReset && snapshot.rxTotal > last.rxTotal
+        if relayRX { inboundAt = now }
+        if relayReset {
+            relayTX = TXWindow()
             inboundAt = nil
-            clearDemand()
         }
-        if rxGrew {
-            inboundAt = now
-            unansweredBytes = 0
-            unansweredAt = nil
-        } else if txDelta > 0 {
-            unansweredAt = unansweredAt ?? now
-            unansweredBytes += min(txDelta, Int64.max - unansweredBytes)
+        if let settles = rebindSettlesAt, wall < settles,
+           snapshot.streams < last.streams || (last.state == "connected" && snapshot.state == "connecting") {
+            rebindSettlesAt = wall
         }
-        if txDelta > 0 || snapshot.txRate > 0 { demandAt = now }
-        let demand = demandAt.map { now - $0 < 60 } ?? false
+        if snapshot.streams != last.streams { streamsChangedAt = now }
         if snapshot.state == "connecting" { connectingSince = connectingSince ?? now }
         else { connectingSince = nil }
-
-        if progressPhase == .recovering {
-            if streamsGrew || rxGrew { lastProgressAt = now }
-            if snapshot.state != "connected" || snapshot.streams < last.streams || rxGrew {
-                recoverySawChange = true
-            }
-        }
+        if isRecovering && (snapshot.streams > last.streams || relayRX) { lastProgressAt = now }
         last = snapshot
+
+        observeTraffic(snapshot, now: now, wall: wall, relayDelta: relayDelta, relayRX: relayRX)
 
         // Supersede work on an old interface, without refunding retries or
         // interrupting a scheduled backoff or exhausted-path cooldown.
         if let path = pendingPath, progressPhase != .waitingForPath,
            progressPhase != .backingOff, now - lastTriggerAt >= 3 {
             pendingPath = nil
-            pathID &+= 1
-            if isRecovering { pathLog?("path=\(pathID) supersedes previous recovery") }
-            trigger(.reconnect, reason: path, now: now, path: path)
+            trigger(.reconnect, reason: path, now: now, origin: .handoff)
             return
         }
 
-        if pathProbe != nil {
-            observePathTraffic(snapshot, now: now, relayTX: txDelta, relayRX: rxGrew)
-            if let proof = pathProbe?.proof, snapshot.streams > 0, pendingPath == nil {
-                pathLog?("path=\(pathID) confirmed proof=\(proof) relay=\(snapshot.streams)/\(snapshot.total)")
-                pathProbe = nil
-                recoveringSince = nil
-                resetLadder()
-                markHealthy(snapshot, now: now)
-                return
-            }
-            if progressPhase == .waiting, let demand = pathProbe?.demandSince,
-               now - demand >= policy.pathTrafficDeadline {
-                scheduleRetry(snapshot, now: now, reason: "no WireGuard response to traffic")
-                return
+        if let origin = verifying, pendingPath == nil, snapshot.streams > 0,
+           let reply = peerReplyAt, now - reply <= policy.sampleMaxAge {
+            pathLog?("source=\(origin.rawValue) episode=\(episodeID) confirmed proof=\(proof) relay=\(snapshot.streams)/\(snapshot.total)")
+            verifying = nil
+            rebindSettlesAt = nil
+            recoveringSince = nil
+            resetLadder()
+            markHealthy(snapshot)
+            return
+        }
+
+        if let until = wakeProbeUntil {
+            if now > until || verifying != nil || peerReplyAt != nil {
+                wakeProbeUntil = nil
+            } else if demandSince != nil && pendingPath == nil {
+                wakeProbeUntil = nil
+                wakeWithDemand?()
             }
         }
 
@@ -328,90 +350,91 @@ final class RecoveryController {
             checkRecovery(snapshot, now: now)
             return
         case .backingOff:
-            guard let until = backoffUntil, let next = pendingAction else { return }
-            // If the core healed by itself during backoff, don't interrupt it.
-            if pathProbe == nil && pendingPath == nil && isConverged(snapshot) && rxGrew {
-                resetLadder()
-                markHealthy(snapshot, now: now)
-            } else if now >= until {
-                pendingAction = nil
-                backoffUntil = nil
-                let path = pendingPath
-                pendingPath = nil
-                if path != nil { pathID &+= 1 }
-                perform(next, reason: path ?? "after backoff", now: now, path: path)
+            guard let until = backoffUntil, let next = pendingAction, now >= until else { return }
+            // A stationary traffic fault must still have recent demand. Sleep
+            // or idle time cannot spend a queued retry on a usable relay.
+            if next != .exhausted, verifying == .stationary, pendingPath == nil, snapshot.streams > 0 {
+                guard let since = demandSince, now - since >= policy.pathTrafficDeadline else { return }
             }
+            let path = pendingPath
+            if next != .exhausted, path != nil {
+                pendingPath = nil
+                episodeID &+= 1
+            }
+            perform(next, reason: path ?? "after backoff", now: now,
+                    origin: path == nil ? (verifying ?? .stationary) : .handoff)
             return
         case .waitingForPath:
-            // Keep the extension alive. Core redial can still restore traffic,
-            // but path flaps cannot spend a new budget during the cooldown.
-            if pathProbe == nil && pendingPath == nil && isConverged(snapshot) && rxGrew {
-                resetLadder()
-                markHealthy(snapshot, now: now)
-            } else if let until = exhaustedUntil, now >= until, let path = pendingPath {
+            guard let until = exhaustedUntil, now >= until else { return }
+            if let path = pendingPath {
                 pendingPath = nil
                 resetLadder()
-                pathID &+= 1
-                trigger(.reconnect, reason: path, now: now, path: path)
+                trigger(.reconnect, reason: path, now: now, origin: .handoff)
+            } else if verifying == .stationary, let demand = demandSince,
+                      demand >= until, now - demand >= policy.pathTrafficDeadline {
+                // A new burst after cooldown gets a new budget. Continuous TX
+                // from the exhausted episode cannot buy repeated hard restarts.
+                resetLadder()
+                trigger(.reconnect, reason: "outbound traffic unanswered after cooldown",
+                        now: now, origin: .stationary)
             }
             return
         default:
             break
         }
 
-        // Idle paths stay usable for the first packet without claiming recovery.
-        if pathProbe != nil, progressPhase == .waiting, snapshot.streams > 0 { return }
+        if verifying != nil {
+            if let since = demandSince, now - since >= policy.pathTrafficDeadline {
+                scheduleRetry(snapshot, now: now, reason: "no WireGuard response to traffic")
+            } else if snapshot.streams == 0 {
+                // A previously usable relay disappeared while waiting for traffic.
+                recoveringSince = now
+                setProgress(.recovering, "waiting for a live relay")
+            }
+            return
+        }
+
         if snapshot.state == "idle" {
             if now - startedAt >= 10 { trigger(.hard, reason: "session ended", now: now) }
             return
         }
         if snapshot.state == "connecting" {
-            // Direct WireGuard can report 1/1 while waiting for the first real traffic
-            // to initiate a handshake. Don't force idle direct peers into a restart loop.
             if let since = connectingSince, now - since >= policy.connectingGrace,
-               snapshot.streams == 0 || demand {
+               snapshot.streams == 0 || demandSince != nil {
                 trigger(.reconnect, reason: "stuck connecting \(Int(now - since))s", now: now)
             }
             return
         }
         guard snapshot.state == "connected" else { return }
 
-        if unansweredBytes >= policy.blackholeMinTxBytes, let since = unansweredAt,
-           now - since >= policy.blackholeGrace {
-            trigger(.reconnect, reason: "tx \(unansweredBytes)B without rx for \(Int(now - since))s", now: now)
-            return
-        }
-
-        if isConverged(snapshot) {
-            if snapshot.handshakeAge > policy.handshakeStale && demand {
-                trigger(.reconnect, reason: "stale handshake with traffic", now: now)
-            } else {
-                markHealthy(snapshot, now: now)
-            }
-            return
-        }
-        healthySince = nil
-        guard snapshot.total > 0 else { return }
-
-        let inboundRecently = inboundAt.map { now - $0 < policy.partialGrace } ?? false
         let stalled = now - streamsChangedAt
+        if let since = demandSince, now - since >= policy.blackholeGrace {
+            let recentRelayRX = inboundAt.map { now - $0 < policy.partialGrace } ?? false
+            let severe = snapshot.streams <= snapshot.total / 2 && stalled >= policy.severeGrace && !recentRelayRX
+            let reason = severe ? "most relay streams stalled with traffic" : "outbound traffic without a WireGuard reply"
+            trigger(.reconnect, reason: reason, now: now)
+            return
+        }
+
+        guard snapshot.total > 0 else { return }
         if snapshot.streams == 0 && stalled >= policy.emptyGrace {
             trigger(.reconnect, reason: "no live streams", now: now)
-        } else if snapshot.streams <= snapshot.total / 2 && stalled >= policy.severeGrace,
-                  demand && !inboundRecently {
-            trigger(.reconnect, reason: "most relay streams stalled with traffic", now: now)
+        } else if snapshot.streams > 0 && peerReplyAt != nil {
+            markHealthy(snapshot)
         } else {
-            // A missing stream alone isn't a reason to interrupt the streams that work.
-            setProgress(.waiting, "core redial pending; \(snapshot.streams)/\(snapshot.total) streams")
+            setProgress(.waiting, "relay \(snapshot.streams)/\(snapshot.total); awaiting WireGuard traffic")
         }
     }
 
     // MARK: - Decide
 
-    private func trigger(_ preferred: Action, reason: String, now: TimeInterval, path: String? = nil) {
+    private func trigger(_ preferred: Action, reason: String, now: TimeInterval,
+                         origin: Origin = .stationary) {
         guard now - lastTriggerAt >= 3 else { return }
-        let needsHard = last.state == "idle"
-        perform(allowedAction(needsHard ? .hard : preferred), reason: reason, now: now, path: path)
+        episodeID &+= 1
+        let action = allowedAction(last.state == "idle" ? .hard : preferred)
+        if action == .exhausted && origin == .handoff { pendingPath = reason }
+        perform(action, reason: reason, now: now, origin: origin)
     }
 
     private func allowedAction(_ preferred: Action) -> Action {
@@ -420,93 +443,128 @@ final class RecoveryController {
         return .exhausted
     }
 
-    private func perform(_ action: Action, reason: String, now: TimeInterval, path: String? = nil) {
+    private func perform(_ action: Action, reason: String, now: TimeInterval,
+                         origin: Origin) {
         lastTriggerAt = now
+        pendingAction = nil
+        backoffUntil = nil
         if action == .exhausted {
-            pendingPath = path
             exhaustedUntil = now + policy.exhaustedCooldown
             setProgress(.waitingForPath, "retry budget exhausted: \(reason); waiting for a settled path or traffic")
             return
         }
 
-        if path != nil || pathProbe != nil {
-            pathProbe = PathProbe(startedWall: monotonicNow(), previous: lastTunnelSample,
-                                  demandSince: nil, proof: nil, nextLog: now)
-            pathLog?("path=\(pathID) action=\(action.rawValue) reason=\(reason) relay=\(last.streams)/\(last.total) soft=\(reconnectAttempts) hard=\(hardAttempts)")
-        }
+        verifying = origin
+        nextLog = now
         lastAction = action
         recoveringSince = now
         lastProgressAt = now
-        recoverySawChange = false
-        healthySince = nil
         streamsChangedAt = now
-        clearDemand()
+        if action == .reconnect { reconnectAttempts += 1 } else { hardAttempts += 1 }
+        let demand = "wgDemandBytes=\(wgTX.bytes) relayDemandBytes=\(relayTX.bytes)"
+        pathLog?("source=\(origin.rawValue) episode=\(episodeID) action=\(action.rawValue) reason=\(reason) relay=\(last.streams)/\(last.total) soft=\(reconnectAttempts) hard=\(hardAttempts) \(demand)")
         setProgress(.recovering, "\(action.rawValue): \(reason)")
-        if action == .reconnect {
-            reconnectAttempts += 1
-            reconnect?(reason)
-        } else {
-            hardAttempts += 1
-            hardRecovery?(reason)
-        }
+        if action == .reconnect { reconnect?(reason) } else { hardRecovery?(reason) }
+        resetEvidence()
+        // MobileReconnect queues work and exposes no soft generation ID. On a
+        // stationary path require evidence after a relay transition or settle interval.
+        rebindSettlesAt = origin == .stationary && action == .reconnect ? proofBoundary + policy.recoverySettle : nil
+        readBaseline()
     }
 
     private func checkRecovery(_ snapshot: Snapshot, now: TimeInterval) {
         guard let since = recoveringSince else { return }
-        if let probe = pathProbe {
-            if let demand = probe.demandSince, now - demand >= policy.pathTrafficDeadline {
-                scheduleRetry(snapshot, now: now, reason: "no WireGuard response to traffic")
-            } else if probe.demandSince == nil, snapshot.streams > 0, now - since >= policy.recoverySettle {
-                setProgress(.waiting, "relay \(snapshot.streams)/\(snapshot.total); waiting for WireGuard traffic")
-            } else if now - since >= policy.recoveryMaxDuration ||
-                        (snapshot.streams == 0 && now - since >= policy.recoveryDeadline) {
-                scheduleRetry(snapshot, now: now, reason: "path validation deadline")
+        if let demand = demandSince, now - demand >= policy.pathTrafficDeadline {
+            scheduleRetry(snapshot, now: now, reason: "no WireGuard response to traffic")
+        } else if verifying == .manual {
+            // Keep the explicit reconnect's existing progress and absolute timeouts.
+            if now - since >= policy.recoveryMaxDuration ||
+                now - (lastProgressAt ?? since) >= policy.recoveryDeadline {
+                scheduleRetry(snapshot, now: now, reason: "recovery deadline")
             }
-            return
+        } else if demandSince == nil, snapshot.streams > 0, now - since >= policy.recoverySettle {
+            setProgress(.waiting, "relay \(snapshot.streams)/\(snapshot.total); waiting for WireGuard traffic")
+        } else if now - since >= policy.recoveryMaxDuration ||
+                    (snapshot.streams == 0 && now - since >= policy.recoveryDeadline) {
+            scheduleRetry(snapshot, now: now, reason: "WireGuard verification deadline")
         }
-        // Immediately after the request, an old healthy snapshot can still be in the
-        // core. It takes actual transition or inbound progress before calling it fixed.
-        if pendingPath == nil, isConverged(snapshot), recoverySawChange, now - since >= policy.recoverySettle {
-            recoveringSince = nil
-            // A confirmed new generation recovered; only count consecutive failures.
-            resetLadder()
-            markHealthy(snapshot, now: now)
-            return
-        }
-        guard now - since >= policy.recoveryMaxDuration ||
-                now - max(since, lastProgressAt ?? since) >= policy.recoveryDeadline else { return }
-        scheduleRetry(snapshot, now: now, reason: "recovery deadline")
     }
 
-    private func observePathTraffic(_ snapshot: Snapshot, now: TimeInterval, relayTX: Int64, relayRX: Bool) {
-        guard var probe = pathProbe else { return }
-        var rxDelta: Int64 = 0
-        var txDelta: Int64 = 0
-        if let sample = snapshot.tunnel, sample.sampledAt > probe.startedWall {
-            if let previous = probe.previous, previous.epoch == sample.epoch {
-                if sample.rxBytes >= previous.rxBytes { rxDelta = sample.rxBytes - previous.rxBytes }
-                if sample.txBytes >= previous.txBytes { txDelta = sample.txBytes - previous.txBytes }
+    private func observeTraffic(_ snapshot: Snapshot, now: TimeInterval, wall: TimeInterval,
+                                relayDelta: Int64, relayRX: Bool) {
+        if let lastDemandAt, now - lastDemandAt > policy.demandWindow { clearDemand() }
+
+        var rx: Int64 = 0
+        var tx: Int64 = 0
+        var reply: String?
+        var replyAt = now
+        var sampleStatus = "wgStats=unavailable"
+        var hasCurrentWG = false
+        if let sample = snapshot.tunnel, sample.hasPeerStats {
+            sampleStatus = "wgStats=ignored"
+            if sample.sampledAt <= wall, wall - sample.sampledAt <= policy.sampleMaxAge,
+               sample.sampledAt > proofBoundary, sample.epoch >= (latestEpoch ?? 0),
+               sample.sampledAt > (previousSample?.sampledAt ?? -.infinity) {
+                hasCurrentWG = true
+                let previous = previousSample
+                let newEpoch = latestEpoch.map { $0 != sample.epoch } ?? false
+                let countersReset = previous.map { sample.rxBytes < $0.rxBytes || sample.txBytes < $0.txBytes } ?? false
+                if newEpoch || countersReset {
+                    clearDemand()
+                    peerReplyAt = nil
+                    proofBoundary = sample.sampledAt
+                } else if let previous, sample.sampledAt - previous.sampledAt <= policy.demandWindow {
+                    rx = sample.rxBytes - previous.rxBytes
+                    tx = sample.txBytes - previous.txBytes
+                }
+                // Go truncates age to seconds. Both bounds keep an aging cached
+                // handshake from repeatedly clearing unanswered outbound traffic.
+                let eligibleAfter = max(proofBoundary, rebindSettlesAt ?? proofBoundary)
+                let handshake = sample.sampledAt - Double(sample.handshakeAge)
+                let oldHandshake = previous.flatMap { $0.handshakeAge >= 0 && $0.epoch == sample.epoch
+                    ? $0.sampledAt - Double($0.handshakeAge) : nil }
+                if sample.handshakeAge >= 0, Double(sample.handshakeAge) <= policy.demandWindow,
+                   handshake - 1 > eligibleAfter,
+                   handshake - 1 > (oldHandshake ?? -.infinity) {
+                    reply = "fresh-handshake"
+                } else if rx > 0, let previous, previous.sampledAt >= eligibleAfter {
+                    reply = "wireguard-rx"
+                }
+                replyAt = now - (wall - sample.sampledAt)
+                previousSample = sample
+                latestEpoch = sample.epoch
+                sampleStatus = "wgRx=\(sample.rxBytes) wgTx=\(sample.txBytes) wgRxDelta=\(rx) wgTxDelta=\(tx) wgEpoch=\(sample.epoch) handshakeAge=\(sample.handshakeAge)"
             }
-            // Go truncates age to seconds: use the conservative lower bound.
-            if sample.handshakeAge >= 0,
-               sample.sampledAt - Double(sample.handshakeAge) - 1 > probe.startedWall {
-                probe.proof = "fresh-handshake"
-            } else if rxDelta > 0 {
-                probe.proof = "wireguard-rx"
+        }
+
+        if let reply {
+            proof = reply
+            peerReplyAt = replyAt
+            clearDemand()
+        } else {
+            // TURN can exchange control packets while WG receives nothing. Its
+            // counters may indicate demand, but only WG can confirm a peer reply.
+            let minimum = verifying == .handoff ? policy.pathDemandMinTXBytes : policy.stationaryDemandMinTXBytes
+            // A lone 148-byte handshake initiation is ambiguous, including on a handoff.
+            let wgDemand = wgTX.add(tx, now: now, window: policy.demandWindow,
+                                    minimum: minimum, singleMinimum: 149)
+            let useRelay = verifying == nil
+                ? (!relayRX || snapshot.handshakeAge > policy.handshakeStale)
+                : !hasCurrentWG || snapshot.handshakeAge > policy.handshakeStale
+            if !useRelay { relayTX = TXWindow() }
+            let relayDemand = useRelay && relayTX.add(relayDelta, now: now, window: policy.demandWindow,
+                                                      minimum: policy.blackholeMinTxBytes)
+            if wgDemand || relayDemand {
+                demandSince = demandSince ?? now
+                lastDemandAt = now
             }
-            probe.previous = sample
         }
-        if txDelta >= policy.pathDemandMinTXBytes ||
-            (snapshot.tunnel == nil && relayTX >= policy.blackholeMinTxBytes) {
-            probe.demandSince = probe.demandSince ?? now
+
+        if let origin = verifying, now >= nextLog {
+            let sinceDemand = demandSince.map { String(Int(now - $0)) } ?? "none"
+            pathLog?("source=\(origin.rawValue) episode=\(episodeID) phase=\(phase.rawValue) relay=\(snapshot.streams)/\(snapshot.total) relayTxDelta=\(relayDelta) relayRxProgress=\(relayRX) \(sampleStatus) demandAge=\(sinceDemand)")
+            nextLog = now + 10
         }
-        if now >= probe.nextLog {
-            let sinceDemand = probe.demandSince.map { String(Int(now - $0)) } ?? "none"
-            let evidence = snapshot.tunnel.map { "wgRx=\($0.rxBytes) wgTx=\($0.txBytes) wgRxDelta=\(rxDelta) wgTxDelta=\(txDelta) wgEpoch=\($0.epoch) handshakeAge=\($0.handshakeAge)" } ?? "wgStats=unavailable"
-            pathLog?("path=\(pathID) phase=\(phase.rawValue) relay=\(snapshot.streams)/\(snapshot.total) relayTxDelta=\(relayTX) relayRxProgress=\(relayRX) \(evidence) demandAge=\(sinceDemand)")
-            probe.nextLog = now + 10
-        }
-        pathProbe = probe
     }
 
     private func scheduleRetry(_ snapshot: Snapshot, now: TimeInterval, reason: String) {
@@ -523,15 +581,8 @@ final class RecoveryController {
         setProgress(.backingOff, "\(next.rawValue) in \(Int(delay))s: \(reason)")
     }
 
-    private func isConverged(_ snapshot: Snapshot) -> Bool {
-        snapshot.state == "connected" && snapshot.total > 0 && snapshot.streams >= snapshot.total
-    }
-
-    private func markHealthy(_ snapshot: Snapshot, now: TimeInterval) {
-        let since = healthySince ?? now
-        healthySince = since
-        if now - since >= policy.healthyReset { resetLadder() }
-        setProgress(.healthy, "streams \(snapshot.streams)/\(snapshot.total)")
+    private func markHealthy(_ snapshot: Snapshot) {
+        setProgress(.healthy, "WireGuard peer replied; relay \(snapshot.streams)/\(snapshot.total)")
     }
 
     private func resetLadder() {
@@ -543,15 +594,36 @@ final class RecoveryController {
     }
 
     private func clearDemand() {
-        unansweredAt = nil
-        unansweredBytes = 0
-        demandAt = nil
+        wgTX = TXWindow()
+        relayTX = TXWindow()
+        demandSince = nil
+        lastDemandAt = nil
+    }
+
+    private func resetEvidence() {
+        clearDemand()
+        previousSample = nil
+        peerReplyAt = nil
+        proofBoundary = monotonicNow()
+        inboundAt = nil
+    }
+
+    /// Synchronously read counters after a command or a resume boundary. This
+    /// reading is only a baseline, including when it contains a recent handshake.
+    private func readBaseline() {
+        guard let sample = sampleWireGuard?(), sample.hasPeerStats, sample.sampledAt >= proofBoundary,
+              sample.sampledAt <= monotonicNow(), sample.epoch >= (latestEpoch ?? 0) else { return }
+        previousSample = sample
+        latestEpoch = sample.epoch
     }
 
     private func updatePause() {
         let paused = !online || sleeping || userPause != nil
-        if paused && pausedAt == nil { pausedAt = monotonicNow() }
-        else if !paused, let since = pausedAt {
+        if paused && pausedAt == nil {
+            pausedAt = monotonicNow()
+            wakeProbeUntil = nil
+            needsBaseline = true
+        } else if !paused, let since = pausedAt {
             pausedDuration += max(0, monotonicNow() - since)
             pausedAt = nil
         }

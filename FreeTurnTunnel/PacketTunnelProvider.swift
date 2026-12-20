@@ -335,19 +335,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let now = Date()
         let lastActive = lastSleepAt ?? lastHealthTick ?? now
         lastSleepAt = nil
-        recovery.noteWake()
-        // Android only kicks the core after a deep sleep. A short screen lock
-        // should not provoke a 30-second TURN liveness probe while traffic is idle.
-        if now.timeIntervalSince(lastActive) >= 60, recovery.canProbeOnWake,
-           !isWaitingForUser {
-            SharedLog.write("[EXT] wake after \(Int(now.timeIntervalSince(lastActive)))s - probing TURN")
-            MobileWake()
-        }
+        recovery.noteWake(afterLongSleep: now.timeIntervalSince(lastActive) >= 60)
     }
 
     // MARK: - Recovery
 
     private func startRecovery() {
+        recovery.sampleWireGuard = { [weak self] in self?.readWireGuardSample() }
+        recovery.wakeWithDemand = { [weak self] in
+            guard let self, !self.isWaitingForUser else { return }
+            SharedLog.write("[EXT] post-wake outbound traffic; probing TURN")
+            MobileWake()
+        }
         recovery.pathLog = { SharedLog.write("[PATH] \($0)") }
         recovery.reconnect = { _ in
             // Core 5.1 retries individual streams itself. Here we rebind the whole
@@ -419,6 +418,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return fd
     }
 
+    private func readWireGuardSample() -> RecoveryController.TunnelSample? {
+        guard let ts = MobileTunnelStats(), ts.up else { return nil }
+        return .init(epoch: tunnelStatsEpoch, sampledAt: ProcessInfo.processInfo.systemUptime,
+                     rxBytes: ts.rxBytes, txBytes: ts.txBytes, handshakeAge: ts.handshakeAgeSec)
+    }
+
     private func currentHealth(sampleTunnel: Bool) -> RecoveryController.Snapshot {
         var snapshot = RecoveryController.Snapshot()
         if let st = MobileGetState() {
@@ -437,14 +442,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             snapshot.state = "captcha"
         }
         // Read WireGuard before the watchdog tick. Frequent samples only during
-        // path verification; do not replay a cached byte sample as fresh data.
+        // traffic verification; do not replay a cached byte sample as fresh data.
         if sampleTunnel {
-            cachedHandshakeAge = -1
-            if let ts = MobileTunnelStats(), ts.up {
-                cachedHandshakeAge = ts.handshakeAgeSec
-                snapshot.tunnel = .init(epoch: tunnelStatsEpoch, sampledAt: ProcessInfo.processInfo.systemUptime,
-                                        rxBytes: ts.rxBytes, txBytes: ts.txBytes, handshakeAge: ts.handshakeAgeSec)
-            }
+            snapshot.tunnel = readWireGuardSample()
+            cachedHandshakeAge = snapshot.tunnel?.handshakeAge ?? -1
         }
         snapshot.handshakeAge = cachedHandshakeAge
         return snapshot
@@ -463,13 +464,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                                              self.recovery.samplesWireGuardFrequently)
             self.recovery.tick(health)
             guard self.started, self.sessionGeneration == generation else { return }
-            let phase = self.recovery.phase
-            let workingRelay = self.recovery.isCheckingPath && health.streams > 0 &&
-                               health.state == "connected"
-            // With a usable subset of streams, let iOS send traffic to prove
-            // or disprove the route instead of holding it in reasserting.
-            self.reasserting = phase == .offline ||
-                ((phase == .recovering || phase == .backingOff || phase == .waitingForPath) && !workingRelay)
+            self.reasserting = self.recovery.shouldReassert(health)
             self.memTicks += 1
             if self.memTicks % 30 == 0 {
                 SharedLog.write("[MEM] \(MobileMemStats())")
